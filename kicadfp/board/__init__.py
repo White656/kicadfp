@@ -9,6 +9,8 @@
     export_gerbers(board, out_dir, basename, mask_margin=None, tent_vias=True) -> list[str]
     gerber_layer(board, layer, ...) -> str     excellon_drill(board) -> str
     move_all_outside(board) / autoplace(board, grid=1.25, spacing=1.0) -> list[BoardFootprint]
+    connection_matrix(board, lam=0, ...) -> ConnMatrix       ConnPlacer(board, rule=...).step()/run()
+    conn_autoplace(board, rule='relative', ...) -> PlacementResult   (размещение по связности)
     add_edge_line / add_outline_rect / remove_edge     (контур Edge.Cuts)
 
 Модель — dataclass'ы :mod:`kicadfp.board.model` (``Board.copy()`` — копия для отмены действий).
@@ -21,4 +23,6 @@ from .drc import drc, DrcError  # noqa: F401
 from .autoroute import autoroute, route_connection, AutorouteResult, RouteResult  # noqa: F401
 from .gerber import export_gerbers, gerber_layer, excellon_drill  # noqa: F401
 from .placement import move_all_outside, autoplace  # noqa: F401
+from .conn_placement import (RULES, ConnMatrix, ConnPlacer, PlacementResult, StepRecord,  # noqa: F401
+                             connection_matrix, conn_autoplace, protocol_csv, protocol_markdown)
 from .outline import add_edge_line, add_outline_rect, remove_edge  # noqa: F401

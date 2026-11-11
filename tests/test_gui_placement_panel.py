@@ -1,0 +1,192 @@
+"""Док-панель «Размещение по связности» (:mod:`kicadfp.gui.placement_panel`): pytest-qt,
+платформа offscreen, плата ``tests/fixtures/boards/346_8.brd`` (копия во временном каталоге).
+Сценарии: шаг меняет позицию и пишет журнал, отмена и повтор, «До конца», «Сброс», протокол
+.md/.csv, исключение цепей питания, оверлей канвы и строка состояния."""
+
+from __future__ import annotations
+
+import os
+import shutil
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest  # noqa: E402
+
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from kicadfp.board import conn_placement as cp  # noqa: E402
+from kicadfp.gui.board_document import Sel  # noqa: E402
+from kicadfp.gui.board_window import BoardWindow  # noqa: E402
+from kicadfp.gui.placement_panel import PlacementPanel, board_poses  # noqa: E402
+
+from ._board_helpers import BRD  # noqa: E402
+
+pytestmark = pytest.mark.gui
+
+
+@pytest.fixture
+def win(qtbot, tmp_path):
+    path = tmp_path / "346_8.brd"
+    shutil.copy(BRD, path)
+    w = BoardWindow()
+    qtbot.addWidget(w)
+    w.resize(1400, 850)
+    w.show()
+    w.show_error = lambda title, text: pytest.fail(f"{title}: {text}")
+    w.ask_save_changes = lambda: "discard"
+    assert w.open_board(path)
+    return w
+
+
+@pytest.fixture
+def panel(win) -> PlacementPanel:
+    p = win.show_conn_placement()
+    assert win.dock_placement.isVisible()
+    return p
+
+
+def fp_pos(win, ref):
+    fp = next(f for f in win.board.footprints if f.ref == ref)
+    return fp.x, fp.y
+
+
+def test_menu_action_and_initial_state(win):
+    acts = [a.text() for a in win.menu_place.actions()]
+    assert "Размещение по связности…" in acts
+    assert not win.dock_placement.isVisible()
+    win.act_conn_place.trigger()
+    p = win.placement_panel
+    assert win.dock_placement.isVisible()
+    assert not p.active and p.total_steps == 2
+    # формулы в комбобоксе, по умолчанию 3.3.6
+    texts = [p.rule_combo.itemText(i) for i in range(p.rule_combo.count())]
+    for f in ("3.3.1", "3.3.3", "3.3.4", "3.3.5", "3.3.6"):
+        assert any(f in t for t in texts)
+    assert p.rule == "relative"
+    # матрица R: X1–DD1 = 8, ненулевые подсвечены
+    t = p.matrix_table
+    assert t.rowCount() == 3 and t.item(0, 1).text() == "8"
+    assert t.item(0, 1).background().color().alpha() > 0
+    assert p.nets_table.rowCount() >= 3
+
+
+def test_step_moves_and_logs(win, panel):
+    before = fp_pos(win, "DD1")
+    rec = panel.step()
+    assert rec is not None and rec.ref == "DD1" and not rec.failed
+    assert fp_pos(win, "DD1") == (rec.x, rec.y) != before
+    assert win.document.is_modified and win.document.can_undo
+    assert panel.steps_table.rowCount() == 1
+    assert panel.steps_table.item(0, 1).text() == "DD1"
+    # c_i: выбранный выделен
+    assert panel.c_table.item(0, 0).text() == "DD1"
+    assert panel.c_table.item(0, 0).font().bold()
+    # строка состояния
+    assert panel.status_text.startswith("Шаг 1/2, элемент DD1, L = ")
+    assert "суммарная длина" in panel.status_text
+    assert win.placement_label.text() == panel.status_text
+    # оверлей: текущий, размещённые, тепловая карта
+    ov = win.canvas.overlay
+    assert ov is not None and ov.current == "DD1" and "X1" in ov.fixed
+    assert ov.heat and ov.best is not None
+    assert min(c for _x, _y, c in ov.heat) == pytest.approx(rec.cost)
+    # параметры заблокированы на время сессии
+    assert not panel.rule_combo.isEnabled()
+    win.canvas.grab()      # отрисовка с оверлеем и легендой не падает
+    panel.heat_check.setChecked(False)
+    assert not win.canvas.overlay.show_heat
+    win.canvas.grab()
+
+
+def test_undo_redo_one_operation_per_step(win, panel):
+    origin = board_poses(win.board)
+    panel.step()
+    after1 = board_poses(win.board)
+    panel.step()
+    assert panel.step_count == 2
+    assert win.undo()
+    assert board_poses(win.board) == after1
+    assert panel.step_count == 1 and panel.steps_table.rowCount() == 1
+    assert win.undo()
+    assert board_poses(win.board) == origin
+    assert panel.step_count == 0 and win.canvas.overlay is None
+    assert win.redo()
+    assert panel.step_count == 1 and board_poses(win.board) == after1
+    # шаг после отмены переписывает «хвост» и совпадает с прежним (алгоритм детерминирован)
+    panel.step()
+    assert panel.step_count == 2 and panel.placer.done
+
+
+def test_run_all_places_everything(win, panel):
+    n = panel.run_all()
+    assert n == 2 and panel.placer.done and not panel.placer.failed
+    assert panel.steps_table.rowCount() == 2
+    assert not panel.step_button.isEnabled()
+    res = panel.placer.result()
+    assert res.total_length < res.before_total_length
+    assert "Шаг 2/2" in panel.status_text
+    # «До конца» — одна операция отмены
+    assert win.undo()
+    assert panel.step_count == 0
+
+
+def test_reset_restores_origin(win, panel):
+    origin = board_poses(win.board)
+    panel.step()
+    assert panel.reset()
+    assert board_poses(win.board) == origin
+    assert not panel.active and panel.rule_combo.isEnabled()
+    assert panel.steps_table.rowCount() == 0 and win.canvas.overlay is None
+    # сброс отменяется
+    assert win.undo()
+    assert board_poses(win.board) != origin
+
+
+def test_manual_edit_breaks_session(win, panel):
+    panel.step()
+    fp = next(f for f in win.board.footprints if f.ref == "R1")
+    win.document.select(Sel("fp", fp))
+    assert win.set_footprint_pose(fp.x + 5, fp.y, fp.rot)
+    assert not panel.active
+    assert "вручную" in panel.status_label.text()
+
+
+def test_protocol_saved(win, panel, tmp_path):
+    assert not panel.protocol_button.isEnabled()
+    panel.run_all()
+    md = tmp_path / "prot.md"
+    win.ask_save_file = lambda title, flt, suggested: str(md)     # панель спрашивает через окно
+    assert panel.save_protocol_interactive() == md
+    text = md.read_text(encoding="utf-8")
+    assert "DD1" in text and "R1" in text
+    csv = panel.save_protocol(tmp_path / "prot.csv")
+    assert ";" in csv.read_text(encoding="utf-8").splitlines()[0]
+    # отказ от выбора файла
+    win.ask_save_file = lambda title, flt, suggested: None
+    assert panel.save_protocol_interactive() is None
+
+
+def test_params_power_and_rule(win, panel):
+    assert panel.exclude_power() >= 2          # GND, Vcc
+    ignored = panel.ignored_nets()
+    assert "GND" in ignored and "Vcc" in ignored
+    m = cp.connection_matrix(win.board, ignore_nets=ignored)
+    assert panel.matrix_table.item(0, 1).text() == f"{m.value('X1', 'DD1'):g}"
+    panel.include_all_nets()
+    assert panel.ignored_nets() == []
+    panel.set_rule("vazhenin")
+    panel.lam_spin.setValue(2)
+    panel.set_net_weight("GND", 3)
+    opts = panel.options()
+    assert opts["rule"] == "vazhenin" and opts["lam"] == 2 and opts["weights"] == {"GND": 3.0}
+    rec = panel.step()
+    assert rec.rule == "vazhenin" and panel.placer.matrix.lam == 2
+
+
+def test_new_board_ends_session(win, panel, tmp_path):
+    panel.step()
+    path = tmp_path / "again.brd"
+    shutil.copy(BRD, path)
+    assert win.open_board(path)
+    assert not panel.active and win.canvas.overlay is None

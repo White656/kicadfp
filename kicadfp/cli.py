@@ -22,8 +22,10 @@
 ``convert IN.mod``             старая библиотека ``.mod`` -> каталог ``.pretty`` (``-o``,
                                ``--compat``, ``--kicad``)
 ``render PATH``                изображение SVG/PNG (``-o``, ``--layers``, ``--scale`` …)
-``gui [PATH]``                 графический интерфейс (нужен PySide6)
+``gui [PATH]``                 единое окно: платы, корпуса, библиотеки (нужен PySide6)
 ``board [FILE]``               редактор плат .brd / .kicad_pcb (нужен PySide6)
+``place FILE``                 размещение корпусов платы по связности (``-o``, ``--rule``,
+                               ``--lam``, ``--grid``, ``--metric``, ``--protocol`` …)
 =============================  =============================================================
 
 PATH — файл ``.kicad_mod`` (KiCad 5–10), каталог ``.pretty`` (команда применяется ко всем
@@ -116,8 +118,9 @@ PATH — файл ``.kicad_mod`` (KiCad 5–10), каталог ``.pretty`` (к�
   {6,7,8,9}`` — формат результата (по умолчанию KiCad 9, для KiCad 8 — ``--kicad 8``).
 * ``render``: без ``-o`` — SVG в stdout; для библиотеки ``-o`` — каталог, файлы
   ``<имя>.svg``/``.png`` (``--format``); ``--width`` — ширина PNG.
-* ``gui [PATH]`` вызывает ``kicadfp.gui.main([PATH])``; без PySide6 — сообщение
-  ``pip install kicadfp[gui]`` и код 2.
+* ``gui [PATH]`` вызывает ``kicadfp.gui.workspace_main([PATH])`` — единое окно
+  (``--legacy`` — ``kicadfp.gui.main([PATH])``, отдельное окно редактора корпусов); без
+  PySide6 — сообщение ``pip install kicadfp[gui]`` и код 2.
 """
 
 from __future__ import annotations
@@ -493,12 +496,49 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--format", choices=_IMAGE_FORMATS,
                     help="формат файлов при выводе в каталог (по умолчанию svg)")
 
-    sp = command("gui", _cmd_gui, "запустить графический интерфейс (нужен PySide6)")
+    sp = command("gui", _cmd_gui, "единое окно: платы, корпуса и библиотеки (нужен PySide6)")
     sp.add_argument("path", metavar="PATH", nargs="?",
-                    help="файл .kicad_mod или каталог .pretty, который открыть")
+                    help="плата .brd/.kicad_pcb, корпус .kicad_mod/.mod или каталог .pretty")
+    sp.add_argument("--legacy", action="store_true",
+                    help="старое отдельное окно редактора корпусов (MainWindow)")
 
     sp = command("board", _cmd_board, "запустить редактор плат .brd / .kicad_pcb (нужен PySide6)")
     sp.add_argument("path", metavar="FILE", nargs="?", help="файл платы, который открыть")
+
+    sp = command("place", _cmd_place, "размещение корпусов платы по связности",
+                 "Последовательное размещение корпусов платы .brd / .kicad_pcb по связности: "
+                 "на каждом шаге по правилу выбирается элемент, сильнее всего связанный с уже "
+                 "размещёнными, и ставится в позицию сетки внутри контура с минимальной "
+                 "суммарной взвешенной длиной связей. Заблокированные корпуса и --fixed не "
+                 "сдвигаются. Без -o файл не записывается. Код возврата 1 — не все корпуса "
+                 "поместились (вынесены за контур).")
+    sp.add_argument("path", metavar="FILE", help="файл платы .brd или .kicad_pcb")
+    sp.add_argument("-o", "--output", metavar="OUT", help="записать результат в OUT")
+    sp.add_argument("--rule", choices=_PLACE_RULES, default="relative",
+                    help="правило выбора элемента: kurtzberg (3.3.1), sum (3.3.3), nets (3.3.4), "
+                         "vazhenin (3.3.5), relative (3.3.6, по умолчанию)")
+    sp.add_argument("--lam", type=int, default=0, metavar="λ",
+                    help="параметр λ формулы 3.3.2, целое ≥ −1 (по умолчанию 0)")
+    sp.add_argument("--grid", type=float, default=1.27, metavar="ММ",
+                    help="шаг сетки позиций, мм (по умолчанию 1.27)")
+    sp.add_argument("--spacing", type=float, default=1.0, metavar="ММ",
+                    help="зазор между корпусами, мм (по умолчанию 1)")
+    sp.add_argument("--edge-margin", type=float, default=0.5, metavar="ММ",
+                    help="отступ от контура, мм (по умолчанию 0.5)")
+    sp.add_argument("--metric", choices=("euclid", "manhattan"), default="euclid",
+                    help="расстояние: euclid (по умолчанию) или manhattan")
+    sp.add_argument("--pad-level", action="store_true",
+                    help="длины между площадками общих цепей вместо центров корпусов")
+    sp.add_argument("--rotations", action="store_true",
+                    help="разрешить повороты на 90, 180, 270°")
+    sp.add_argument("--fixed", metavar="REF,…", help="не сдвигать эти корпуса (через запятую)")
+    sp.add_argument("--first", metavar="REF", help="разместить этот корпус первым")
+    sp.add_argument("--ignore-nets", metavar="ИМЕНА",
+                    help="не учитывать цепи (через запятую, шаблоны GND*; power — цепи питания)")
+    sp.add_argument("--max-net-size", type=int, metavar="N",
+                    help="не учитывать цепи, соединяющие больше N корпусов")
+    sp.add_argument("--protocol", metavar="ФАЙЛ",
+                    help="протокол размещения: .md (Markdown) или .csv")
     return parser
 
 
@@ -2228,8 +2268,9 @@ def _cmd_render(ns: argparse.Namespace, extras: list[str]) -> int:
 # gui
 # ---------------------------------------------------------------------------------------------
 
-def _load_gui_main() -> Callable[..., Any]:
-    """``kicadfp.gui.main`` (ленивый импорт); ``_CliError`` — нет PySide6 или GUI."""
+def _load_gui_main(legacy: bool = True) -> Callable[..., Any]:
+    """``kicadfp.gui.main`` (ленивый импорт; ``legacy=False`` — единое окно
+    ``kicadfp.gui.workspace_main``, если оно есть); ``_CliError`` — нет PySide6 или GUI."""
     install = f"для графического интерфейса нужен PySide6: установите его командой {_INSTALL_GUI}"
     try:
         spec = importlib.util.find_spec("PySide6")
@@ -2247,6 +2288,10 @@ def _load_gui_main() -> Callable[..., Any]:
     if not callable(func):
         raise _CliError("графический интерфейс недоступен: в этой версии kicadfp нет "
                         "kicadfp.gui.main")
+    if not legacy:
+        workspace = getattr(module, "workspace_main", None)
+        if callable(workspace):
+            return workspace
     return func
 
 
@@ -2271,10 +2316,57 @@ def _cmd_board(ns: argparse.Namespace, extras: list[str]) -> int:
     return int(module.main([ns.path] if ns.path is not None else []) or 0)
 
 
+_PLACE_RULES = ("kurtzberg", "sum", "nets", "vazhenin", "relative")
+
+
+def _cmd_place(ns: argparse.Namespace, extras: list[str]) -> int:
+    """``place FILE``: размещение по связности (:func:`kicadfp.board.conn_autoplace`)."""
+    from .board import conn_placement as _cp
+    from .board import io as _bio
+
+    if not Path(ns.path).is_file():
+        raise _CliError(f"{ns.path}: файл не найден")
+    board = _bio.load(ns.path)
+
+    def split(text: str | None) -> list[str]:
+        return [t.strip() for t in (text or "").split(",") if t.strip()]
+
+    ignore: list[str] = []
+    for name in split(ns.ignore_nets):
+        ignore += list(_cp.POWER_NET_PATTERNS) if name.lower() == "power" else [name]
+    result = _cp.conn_autoplace(
+        board, rule=ns.rule, lam=ns.lam, grid=ns.grid, spacing=ns.spacing,
+        edge_margin=ns.edge_margin, metric=ns.metric, pad_level=ns.pad_level,
+        rotations=(0, 90, 180, 270) if ns.rotations else (0,), fixed_refs=split(ns.fixed),
+        first_ref=ns.first or None, ignore_nets=ignore, max_net_size=ns.max_net_size)
+    info = _cp.RULES[ns.rule]
+    _out(f"правило: {info.name} ({info.formula}), λ = {result.params['lam']}")
+    for s in result.steps:
+        if s.failed:
+            _out(f"шаг {s.index}: {s.ref} — места нет, вынесен за контур")
+        else:
+            _out(f"шаг {s.index}: {s.ref} -> X {s.x:.4f}, Y {s.y:.4f}, поворот {s.rot:g}°, "
+                 f"L = {s.cost:.3f}")
+    _out(f"Σ r_ij·d_ij: {result.before_total_length:.3f} -> {result.total_length:.3f}")
+    _out(f"длина линий связей, мм: {result.before_ratsnest_length:.3f} -> "
+         f"{result.ratsnest_length:.3f}")
+    if ns.protocol:
+        text = (_cp.protocol_csv(result) if ns.protocol.lower().endswith(".csv")
+                else _cp.protocol_markdown(result))
+        Path(ns.protocol).write_text(text, encoding="utf-8")
+    if ns.output:
+        _bio.save(board, ns.output)
+    if result.failed:
+        _err("не поместились (вынесены за контур): " + ", ".join(result.failed))
+        return EXIT_ISSUES
+    return EXIT_OK
+
+
 def _cmd_gui(ns: argparse.Namespace, extras: list[str]) -> int:
-    """``gui [PATH]``: запустить графический интерфейс (``kicadfp.gui.main([PATH])``)."""
+    """``gui [PATH]``: единое окно (``kicadfp.gui.workspace_main([PATH])``); ``--legacy`` —
+    старое окно редактора корпусов (``kicadfp.gui.main([PATH])``)."""
     if ns.path is not None and not Path(ns.path).exists():
         raise _CliError(f"{ns.path}: файл или каталог не найден")
-    func = _load_gui_main()
+    func = _load_gui_main(legacy=bool(getattr(ns, "legacy", False)))
     result = func([ns.path] if ns.path is not None else [])
     return int(result or 0)

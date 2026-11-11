@@ -37,7 +37,7 @@ from .. import board as kb
 from ..board import model as bm
 from .board_document import BoardDocument, Sel
 
-__all__ = ["BoardCanvas", "GRID_STEPS", "COLORS", "RouteState"]
+__all__ = ["BoardCanvas", "GRID_STEPS", "COLORS", "RouteState", "PlacementOverlay", "HEAT_RAMP"]
 
 #: Шаги сетки, мм (по умолчанию 1.25).
 GRID_STEPS = (0.25, 0.5, 1.25, 2.5, 10.0, 1.27)
@@ -62,6 +62,42 @@ def _qc(key: str, alpha: float = 1.0) -> QColor:
     c = QColor(COLORS.get(key, key))
     c.setAlphaF(alpha)
     return c
+
+
+#: Шкала тепловой карты стоимости: от минимума L (зелёный) к максимуму (красный).
+HEAT_RAMP = ("#1a9850", "#91cf60", "#fee08b", "#fc8d59", "#d73027")
+
+
+def heat_color(t: float, alpha: float = 1.0) -> QColor:
+    """Цвет шкалы :data:`HEAT_RAMP` для доли ``t`` ∈ [0, 1]."""
+    t = min(1.0, max(0.0, t)) * (len(HEAT_RAMP) - 1)
+    i = min(int(t), len(HEAT_RAMP) - 2)
+    a, b = QColor(HEAT_RAMP[i]), QColor(HEAT_RAMP[i + 1])
+    f = t - i
+    c = QColor.fromRgbF(a.redF() + (b.redF() - a.redF()) * f, a.greenF() + (b.greenF() - a.greenF()) * f,
+                        a.blueF() + (b.blueF() - a.blueF()) * f)
+    c.setAlphaF(alpha)
+    return c
+
+
+@dataclass
+class PlacementOverlay:
+    """Оверлей размещения по связности (рисует канва поверх платы).
+
+    ``current`` — корпус, выбранный на шаге; ``placed`` — уже размещённые (E_k);
+    ``fixed`` — закреплённые (E₀); корпуса задаются обозначениями (объекты платы после
+    отмены — другие экземпляры). ``heat`` — кандидаты позиций ``(cx, cy, L)`` (центры
+    габарита), ``cell`` — размер клетки тепловой карты, мм; ``best`` — центр выбранной
+    позиции; ``show_heat`` — показывать ли тепловую карту; ``title`` — подпись легенды."""
+
+    current: str = ""
+    placed: list[str] = field(default_factory=list)
+    fixed: list[str] = field(default_factory=list)
+    heat: list[tuple[float, float, float]] = field(default_factory=list)
+    cell: float = 1.27
+    best: tuple[float, float] | None = None
+    show_heat: bool = True
+    title: str = ""
 
 
 @dataclass
@@ -111,6 +147,8 @@ class BoardCanvas(QWidget):
         self._drag: dict[str, Any] | None = None
         self._font = QFont("sans-serif")
         self._font.setPixelSize(100)
+        #: Оверлей размещения по связности (:class:`PlacementOverlay`) или ``None``.
+        self.overlay: PlacementOverlay | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(320, 240)
@@ -176,6 +214,11 @@ class BoardCanvas(QWidget):
         if name in self.show_layers:
             self.show_layers[name] = bool(on)
             self.update()
+
+    def set_overlay(self, overlay: PlacementOverlay | None) -> None:
+        """Показать оверлей размещения по связности (``None`` — убрать)."""
+        self.overlay = overlay
+        self.update()
 
     def _on_loaded(self) -> None:
         self.route = None
@@ -702,6 +745,7 @@ class BoardCanvas(QWidget):
         px = 1.0 / self.scale
         self._draw_board(p, b, px)
         p.restore()
+        self._draw_heat_legend(p)
         p.end()
 
     def _draw_board(self, p: QPainter, b: kb.Board, px: float) -> None:
@@ -712,6 +756,7 @@ class BoardCanvas(QWidget):
         for e in b.edges:
             p.setPen(self._pen(_qc("edge"), e.w or 0.1))
             self._path_gfx(p, e)
+        self._draw_heat(p)
         hl = self.hl_net
         order = ("B", "F") if self._layer == "F" else ("F", "B")
         for L in order:
@@ -797,6 +842,7 @@ class BoardCanvas(QWidget):
             for e in self.doc.rats:
                 p.drawLine(QPointF(e.a.x, e.a.y), QPointF(e.b.x, e.b.y))
             p.setOpacity(1.0)
+        self._draw_overlay_frames(p, b, px)
         self._draw_selection(p, px)
         # DRC
         if self.doc.drc:
@@ -806,6 +852,93 @@ class BoardCanvas(QWidget):
                 p.drawLine(QPointF(m.x - r, m.y - r), QPointF(m.x + r, m.y + r))
                 p.drawLine(QPointF(m.x + r, m.y - r), QPointF(m.x - r, m.y + r))
         self._draw_previews(p, px)
+
+    # --- оверлей размещения по связности -------------------------------------------------------
+    def _heat_range(self) -> tuple[float, float] | None:
+        ov = self.overlay
+        if ov is None or not ov.show_heat or not ov.heat:
+            return None
+        costs = [c for _x, _y, c in ov.heat]
+        return min(costs), max(costs)
+
+    def _draw_heat(self, p: QPainter) -> None:
+        rng = self._heat_range()
+        if rng is None:
+            return
+        ov = self.overlay
+        lo, hi = rng
+        span = hi - lo
+        half = max(ov.cell, 0.1) * 0.45
+        p.setPen(Qt.PenStyle.NoPen)
+        for x, y, c in ov.heat:
+            p.setBrush(heat_color((c - lo) / span if span > 1e-12 else 0.0, 0.55))
+            p.drawRect(QRectF(x - half, y - half, 2 * half, 2 * half))
+        if ov.best is not None:
+            bx, by = ov.best
+            r = max(half * 1.6, 1.0)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(self._pen(_qc("sel"), 0.25))
+            p.drawEllipse(QPointF(bx, by), r, r)
+
+    def _draw_overlay_frames(self, p: QPainter, b: kb.Board, px: float) -> None:
+        ov = self.overlay
+        if ov is None:
+            return
+        by_ref = {fp.ref: fp for fp in b.footprints}
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        def frame(ref: str, color: str, width: float, pad: float, dash: bool = False) -> None:
+            fp = by_ref.get(ref)
+            if fp is None:
+                return
+            x0, y0, x1, y1 = bm.fp_bbox(fp)
+            pen = self._pen(QColor(color), width)
+            if dash:
+                pen.setStyle(Qt.PenStyle.CustomDashLine)
+                pen.setDashPattern([3, 2])
+            p.setPen(pen)
+            p.drawRect(QRectF(x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad))
+
+        for ref in ov.fixed:
+            frame(ref, "#5aa0ff", 2 * px, 0.8, dash=True)
+        for ref in ov.placed:
+            if ref != ov.current and ref not in ov.fixed:
+                frame(ref, "#7ee08a", 2 * px, 0.8)
+        if ov.current:
+            frame(ov.current, "#ffa53a", 3.5 * px, 1.1)
+
+    def _draw_heat_legend(self, p: QPainter) -> None:
+        rng = self._heat_range()
+        if rng is None:
+            return
+        lo, hi = rng
+        title = self.overlay.title or "Стоимость L"
+        p.save()
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        p.setFont(font)
+        fm = QFontMetricsF(font)
+        bar_w, bar_h, pad = 180.0, 10.0, 8.0
+        lo_s, hi_s = f"мин {lo:.2f}", f"макс {hi:.2f}"
+        w = max(bar_w, fm.horizontalAdvance(title), fm.horizontalAdvance(lo_s + "   " + hi_s)) + 2 * pad
+        h = 2 * fm.height() + bar_h + 3 * pad
+        box = QRectF(10, self.height() - h - 10, w, h)
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1))
+        p.setBrush(QColor(11, 13, 16, 215))
+        p.drawRoundedRect(box, 4, 4)
+        p.setPen(QColor("#d8dde6"))
+        p.drawText(QPointF(box.left() + pad, box.top() + pad + fm.ascent()), title)
+        top = box.top() + 2 * pad + fm.height()
+        n = 36
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(n):
+            p.setBrush(heat_color(i / (n - 1)))
+            p.drawRect(QRectF(box.left() + pad + bar_w * i / n, top, bar_w / n + 0.5, bar_h))
+        p.setPen(QColor("#d8dde6"))
+        ty = top + bar_h + pad / 2 + fm.ascent()
+        p.drawText(QPointF(box.left() + pad, ty), lo_s)
+        p.drawText(QPointF(box.left() + pad + bar_w - fm.horizontalAdvance(hi_s), ty), hi_s)
+        p.restore()
 
     def _draw_selection(self, p: QPainter, px: float) -> None:
         s = self.doc.selected

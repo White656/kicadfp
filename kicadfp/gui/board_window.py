@@ -42,6 +42,7 @@ from ..board import model as bm
 from .app import app_icon
 from .board_canvas import GRID_STEPS, OUTLINE_GRID, BoardCanvas
 from .board_document import BoardDocument, Sel
+from .placement_panel import PlacementPanel
 
 __all__ = ["BoardWindow", "SelectionPanel", "NetClassTable", "RectOutlineDialog", "BOARD_FILTER",
            "main"]
@@ -321,6 +322,7 @@ class BoardWindow(QMainWindow):
         self.setCentralWidget(self.canvas)
         self._create_docks()
         self._create_actions()
+        self._create_placement_dock()
         self._create_menus()
         self._create_toolbar()
         self._create_status_bar()
@@ -498,6 +500,8 @@ class BoardWindow(QMainWindow):
         m = self.menu_place = mb.addMenu("Р&азмещение")
         m.addActions([self.act_move_all, self.act_autoplace])
         m.addSeparator()
+        m.addAction(self.act_conn_place)
+        m.addSeparator()
         m.addActions([self.act_rotate, self.act_lock])
         m = self.menu_route = mb.addMenu("&Трассировка")
         m.addActions([self.act_route_tool, self.act_via])
@@ -512,8 +516,40 @@ class BoardWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.act_fit)
         m.addSeparator()
-        for d in (self.dock_info, self.dock_classes, self.dock_drc):
+        for d in (self.dock_info, self.dock_classes, self.dock_drc, self.dock_placement):
             m.addAction(d.toggleViewAction())
+
+    def _create_placement_dock(self) -> None:
+        """Док «Размещение по связности» (скрыт до команды меню) и действие
+        «Размещение → Размещение по связности…»."""
+        panel = self.placement_panel = PlacementPanel(self._doc, self.canvas)
+        panel.ask_save_file = lambda t, f, s: self.ask_save_file(t, f, s)
+        panel.show_error = lambda t, m: self.show_error(t, m)
+        #: Постоянная надпись строки состояния: «Шаг k/n, элемент …, L = …, суммарная длина …».
+        self.placement_label = QLabel("")
+        self.placement_label.setVisible(False)
+        self.statusBar().addPermanentWidget(self.placement_label)
+        panel.status_changed.connect(self._on_placement_status)
+        d = self.dock_placement = QDockWidget("Размещение по связности", self)
+        d.setObjectName("dock_conn_placement")
+        d.setWidget(panel)
+        d.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, d)
+        d.hide()
+        self.act_conn_place = self._act("Размещение по связности…", self.show_conn_placement,
+                                        tip="Пошаговое размещение по связности: правила 3.3.1–3.3.6, "
+                                            "матрица R, тепловая карта L")
+
+    def _on_placement_status(self, text: str) -> None:
+        self.placement_label.setText(text)
+        self.placement_label.setVisible(bool(text))
+
+    def show_conn_placement(self) -> PlacementPanel:
+        """Показать док «Размещение по связности» и вернуть панель."""
+        self.dock_placement.show()
+        self.dock_placement.raise_()
+        self.resizeDocks([self.dock_placement], [440], Qt.Orientation.Horizontal)
+        return self.placement_panel
 
     def _create_toolbar(self) -> None:
         tb = self.toolbar = QToolBar("Панель инструментов", self)
@@ -650,7 +686,8 @@ class BoardWindow(QMainWindow):
         self.act_lock.setEnabled(bool(sel and sel.kind == "fp"))
         for act in (self.act_move_all, self.act_autoplace, self.act_auto, self.act_auto_all,
                     self.act_clear_tracks, self.act_outline_rect, self.act_outline_line,
-                    self.act_route_tool, self.act_via, self.act_drc, self.act_fit):
+                    self.act_route_tool, self.act_via, self.act_drc, self.act_fit,
+                    self.act_conn_place):
             act.setEnabled(has)
 
     def _on_layer(self, layer: str) -> None:

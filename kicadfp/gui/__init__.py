@@ -13,7 +13,13 @@
   графики/текстов; :mod:`kicadfp.gui.props_panel` — панель свойств корпуса;
   :mod:`kicadfp.gui.libtree` — дерево библиотек; :mod:`kicadfp.gui.dialogs` — диалоги;
 * :mod:`kicadfp.gui.mainwindow` — главное окно :class:`MainWindow`, собирающее всё это
-  (меню, панель инструментов, док-панели, строка состояния, настройки ``QSettings``).
+  (меню, панель инструментов, док-панели, строка состояния, настройки ``QSettings``);
+* :mod:`kicadfp.gui.workspace` — единое окно :class:`WorkspaceWindow`: редактор плат,
+  редактор корпусов и библиотеки во вкладках (:mod:`kicadfp.gui.start_page` — стартовая
+  страница, :mod:`kicadfp.gui.theme` — тёмная и светлая темы).
+
+:func:`main` запускает отдельное окно редактора корпусов (``kicadfp-gui``),
+:func:`workspace_main` — единое окно (``kicadfp gui``).
 
 Импорт пакета не загружает PySide6: :func:`main` и имена :data:`__all__` импортируют его
 при первом обращении, поэтому ``kicadfp gui`` без PySide6 выдаёт понятное сообщение.
@@ -29,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
-    "main", "create_app", "MainWindow", "FootprintDocument", "DocumentCommand",
+    "main", "workspace_main", "create_app", "MainWindow", "WorkspaceWindow", "FootprintDocument", "DocumentCommand",
     "SetAttrCommand", "SetAttrsCommand", "AddItemCommand", "RemoveItemCommand",
     "ReplaceNodeCommand", "OperationCommand", "BatchCommand",
 ]
@@ -52,6 +58,7 @@ _USAGE = """\
 _LAZY: dict[str, tuple[str, str]] = {
     "create_app": ("app", "create_app"),
     "MainWindow": ("mainwindow", "MainWindow"),
+    "WorkspaceWindow": ("workspace", "WorkspaceWindow"),
     "FootprintDocument": ("document", "FootprintDocument"),
     "DocumentCommand": ("commands", "DocumentCommand"),
     "SetAttrCommand": ("commands", "SetAttrCommand"),
@@ -161,3 +168,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     for path in paths:
         _open_in_window(window, path)
     return int(app.exec() or 0)
+
+
+_WORKSPACE_USAGE = """\
+использование: kicadfp gui [--legacy] [ПУТЬ …]
+
+Единое окно kicadfp: редактор плат, редактор корпусов и библиотеки во вкладках.
+
+  ПУТЬ       плата (.brd, .kicad_pcb), корпус (.kicad_mod, .mod) или каталог .pretty
+  --legacy   старое отдельное окно редактора корпусов
+
+Ключи Qt (например, -platform offscreen) передаются Qt.
+Тема оформления: переменная окружения KICADFP_THEME=dark|light|auto (по умолчанию — тёмная).
+"""
+
+
+def workspace_main(argv: Sequence[str] | None = None) -> int:
+    """Запустить единое окно :class:`~kicadfp.gui.workspace.WorkspaceWindow`
+    (``kicadfp gui [ПУТЬ …]``); ``--legacy`` в ``argv`` — отдельное окно редактора корпусов
+    (:func:`main`). Коды возврата — как у :func:`main`."""
+    args = [os.fspath(a) for a in (sys.argv[1:] if argv is None else argv)]
+    if "--legacy" in args:
+        return main([a for a in args if a != "--legacy"])
+    if any(a in ("-h", "--help") for a in args):
+        print(_WORKSPACE_USAGE, end="")
+        return 0
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+    except ImportError as e:
+        _err(f"для графического интерфейса нужен PySide6: установите его командой "
+             f"{INSTALL_HINT} ({e})")
+        return 2
+    try:
+        from .workspace import main as run
+    except ImportError as e:
+        if (e.name or "").split(".")[0] in ("PySide6", "shiboken6"):
+            _err(f"не хватает модуля PySide6 ({e}): переустановите его командой {INSTALL_HINT}")
+        else:
+            _err(f"не удалось загрузить единое окно: {e}")
+        return 2
+    return int(run(args) or 0)
