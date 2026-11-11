@@ -5,7 +5,19 @@
 цепей (имя, ρ, ω, флажок «учитывать»; кнопка «Исключить питание»), сетка, метрика,
 повороты, «по площадкам». Кнопки «Шаг», «До конца», «Сброс», «Протокол…» (.md или .csv).
 Вкладки: «Матрица R» (refs × refs, ненулевые подсвечены), «Шаги» (журнал), «c_i»
-(характеристики последнего шага, выбранный элемент выделен).
+(характеристики последнего шага, выбранный элемент выделен), «Сравнение» (методы
+улучшения), «Матрица ΔF» (−ΔF первой итерации pairs-matrix).
+
+Параметры А (отступ от контура, ``edge_margin``), Б (зазор между корпусами, ``spacing``),
+С (шаг сетки, ``grid``) общие для размещения и оптимизации. Вкладка «Корпуса (E₀)»: флажок
+«Закреплён» = ``fp.locked`` (через отмену документа, синхронно с «Заблокировать» окна);
+закреплённые корпуса образуют начальное множество E₀; «Первый элемент» — ``first_ref``.
+
+Блок «Улучшение размещения» (:mod:`kicadfp.board.conn_optimize`): локальные сдвиги, парные
+перестановки (классические и через матрицу), «Сравнить все» (лучший результат применяется).
+Каждое действие — одна операция отмены; оптимизация завершает сессию размещения (её
+протокол сохраняется). Блок «Результат»: время, F до → после, длина резинок, число связей
+и шагов/перестановок. «Протокол…» включает размещение и оптимизацию.
 
 Сессия начинается с первого шага: исходная расстановка запоминается, алгоритм
 (:class:`~kicadfp.board.conn_placement.ConnPlacer`) работает на рабочей копии платы, а
@@ -29,6 +41,7 @@
 from __future__ import annotations
 
 import glob
+import time
 from collections.abc import Callable
 from os import PathLike
 from pathlib import Path
@@ -37,11 +50,13 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QMessageBox, QPushButton, QSpinBox, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                               QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
+                               QHeaderView, QLabel, QMessageBox, QPushButton, QScrollArea,
+                               QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+                               QWidget)
 
 from .. import board as kb
+from ..board import conn_optimize as co
 from ..board import conn_placement as cp
 from .board_canvas import BoardCanvas, PlacementOverlay
 from .board_document import BoardDocument
@@ -52,6 +67,9 @@ PROTOCOL_FILTER = "Протокол Markdown (*.md);;Таблица CSV (*.csv)"
 _HL = QColor(255, 165, 58, 90)          # ненулевые r_ij
 _SEL = QColor(255, 165, 58, 150)        # выбранный элемент
 _FAIL = QColor(216, 58, 58, 90)
+_METHOD_NAMES = {"local": "Локальная оптимизация (сдвиг на шаг сетки)",
+                 "pairs-classic": "Парные перестановки — классические (Селютин)",
+                 "pairs-matrix": "Парные перестановки — через матрицу"}
 
 Pose = tuple
 
@@ -119,6 +137,14 @@ class PlacementPanel(QWidget):
         self._states: dict[int, tuple[Pose, ...]] = {}
         self._applying = False
         self._status = ""
+        self._place_elapsed = 0.0
+        #: Результаты оптимизаций в порядке выполнения (для протокола).
+        self._opt_results: list[co.OptimizeResult] = []
+        #: Последнее «Сравнить все».
+        self._compare: list[co.OptimizeResult] = []
+        #: Протокол размещения, сохранённый перед оптимизацией (сессия при этом завершается).
+        self._place_md = ""
+        self._last_result: co.OptimizeResult | None = None
 
         self._build()
         self.doc.changed.connect(self._on_doc_changed)
@@ -127,7 +153,16 @@ class PlacementPanel(QWidget):
 
     # --- построение ---------------------------------------------------------------------------
     def _build(self) -> None:
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(4, 4, 4, 4)
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -146,24 +181,12 @@ class PlacementPanel(QWidget):
         self.lam_spin = QSpinBox()
         self.lam_spin.setRange(-1, 99)
         self.lam_spin.setToolTip("Целый параметр λ ≥ −1 формулы 3.3.2: r_ij = Σ ((ρ_s + λ)/ρ_s)·ω_s")
-        self.grid_spin = QDoubleSpinBox()
-        self.grid_spin.setRange(0.05, 50.0)
-        self.grid_spin.setDecimals(2)
-        self.grid_spin.setSingleStep(0.25)
-        self.grid_spin.setValue(1.27)
-        self.grid_spin.setSuffix(" мм")
-        self.grid_spin.setToolTip("Шаг сетки начала корпуса")
-        row.addWidget(QLabel("λ"))
-        row.addWidget(self.lam_spin)
-        row.addSpacing(8)
-        row.addWidget(QLabel("Сетка"))
-        row.addWidget(self.grid_spin, 1)
-        form.addRow(row)
-
-        row = QHBoxLayout()
         self.metric_combo = QComboBox()
         for key, name in cp.METRICS.items():
             self.metric_combo.addItem(name.capitalize(), key)
+        row.addWidget(QLabel("λ"))
+        row.addWidget(self.lam_spin)
+        row.addSpacing(8)
         row.addWidget(QLabel("Метрика"))
         row.addWidget(self.metric_combo, 1)
         form.addRow(row)
@@ -182,7 +205,39 @@ class PlacementPanel(QWidget):
         form.addRow(row)
         lay.addLayout(form)
 
-        # цепи
+        # А / Б / С — крупно
+        abc = QGroupBox("Параметры размещения и оптимизации")
+        af = QFormLayout(abc)
+        big = QFont(self.font())
+        big.setPointSizeF(big.pointSizeF() * 1.15)
+        big.setBold(True)
+
+        def mm_spin(lo: float, hi: float, val: float, step: float) -> QDoubleSpinBox:
+            s = QDoubleSpinBox()
+            s.setRange(lo, hi)
+            s.setDecimals(2)
+            s.setSingleStep(step)
+            s.setValue(val)
+            s.setSuffix(" мм")
+            s.setFont(big)
+            s.setMinimumWidth(110)
+            return s
+
+        self.edge_spin = mm_spin(0.0, 50.0, 0.5, 0.25)
+        self.spacing_spin = mm_spin(0.0, 50.0, 1.0, 0.25)
+        self.grid_spin = mm_spin(0.05, 50.0, 1.27, 0.25)
+        self.edge_spin.setToolTip("edge_margin: отступ габарита корпуса от контура Edge.Cuts")
+        self.spacing_spin.setToolTip("spacing: минимальный зазор между габаритами корпусов")
+        self.grid_spin.setToolTip("grid: шаг сетки начала корпуса (и шаг локальных сдвигов)")
+        for text, w in (("А — расстояние до контура платы, мм", self.edge_spin),
+                        ("Б — расстояние между корпусами, мм", self.spacing_spin),
+                        ("С — шаг сетки, мм", self.grid_spin)):
+            lab = QLabel(text)
+            lab.setFont(big)
+            af.addRow(lab, w)
+        lay.addWidget(abc)
+
+        # цепи и корпуса
         self.nets_table = _table(["Учитывать", "Цепь", "ρ", "ω"])
         self.nets_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
                                         | QAbstractItemView.EditTrigger.EditKeyPressed
@@ -192,8 +247,10 @@ class PlacementPanel(QWidget):
         h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for c in (0, 2, 3):
             h.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        self.nets_table.setMinimumHeight(120)
-        lay.addWidget(self.nets_table, 2)
+        nets_box = QWidget()
+        nl = QVBoxLayout(nets_box)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.addWidget(self.nets_table)
         row = QHBoxLayout()
         self.power_button = QPushButton("Исключить питание")
         self.power_button.setToolTip("Снять флажки у цепей питания: " + ", ".join(cp.POWER_NET_PATTERNS))
@@ -201,9 +258,32 @@ class PlacementPanel(QWidget):
         row.addWidget(self.power_button)
         row.addWidget(self.all_nets_button)
         row.addStretch(1)
-        lay.addLayout(row)
+        nl.addLayout(row)
 
-        # кнопки
+        self.fp_table = _table(["Закреплён", "Корпус", "X, мм", "Y, мм"])
+        self.fp_table.setToolTip("Закреплённые корпуса не двигаются и образуют начальное множество E₀")
+        fh = self.fp_table.horizontalHeader()
+        fh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for c in (0, 2, 3):
+            fh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        fp_box = QWidget()
+        fl = QVBoxLayout(fp_box)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.addWidget(self.fp_table)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Первый элемент:"))
+        self.first_combo = QComboBox()
+        self.first_combo.setToolTip("Корпус, который ставится первым («авто» — по правилу выбора)")
+        row.addWidget(self.first_combo, 1)
+        fl.addLayout(row)
+
+        self.input_tabs = QTabWidget()
+        self.input_tabs.addTab(fp_box, "Корпуса (E₀)")
+        self.input_tabs.addTab(nets_box, "Цепи")
+        self.input_tabs.setMinimumHeight(190)
+        lay.addWidget(self.input_tabs, 2)
+
+        # кнопки размещения
         row = QHBoxLayout()
         self.step_button = QPushButton("Шаг")
         self.run_button = QPushButton("До конца")
@@ -212,15 +292,47 @@ class PlacementPanel(QWidget):
         self.step_button.setToolTip("Выбрать и поставить очередной элемент")
         self.run_button.setToolTip("Разместить все оставшиеся элементы")
         self.reset_button.setToolTip("Вернуть исходную расстановку и завершить сессию")
-        self.protocol_button.setToolTip("Сохранить протокол шагов (.md или .csv)")
+        self.protocol_button.setToolTip("Сохранить протокол размещения и оптимизации (.md или .csv)")
         for b in (self.step_button, self.run_button, self.reset_button, self.protocol_button):
             row.addWidget(b)
         lay.addLayout(row)
 
+        # улучшение размещения
+        og = QGroupBox("Улучшение размещения")
+        ol = QVBoxLayout(og)
+        self.opt_buttons: dict[str, QPushButton] = {}
+        for key, text, tip in (
+                ("local", "Локальная оптимизация (сдвиг на шаг сетки)",
+                 "Сдвиги корпусов на ±С в 8 направлениях, пока F уменьшается"),
+                ("pairs-classic", "Парные перестановки — классические (Селютин)",
+                 "Перестановка пары с наибольшим улучшением, полный пересчёт F"),
+                ("pairs-matrix", "Парные перестановки — через матрицу",
+                 "То же через матрицу приращений ΔF_ij")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, k=key: self.optimize(k))
+            ol.addWidget(b)
+            self.opt_buttons[key] = b
+        self.compare_button = QPushButton("Сравнить все")
+        self.compare_button.setToolTip("Прогнать три метода на копиях и применить лучший результат")
+        self.compare_button.clicked.connect(lambda _c=False: self.compare_all())
+        ol.addWidget(self.compare_button)
+        lay.addWidget(og)
+
+        # результат
+        rg = QGroupBox("Результат")
+        rl = QVBoxLayout(rg)
+        self.result_label = QLabel("Действий ещё не было.")
+        self.result_label.setWordWrap(True)
+        self.result_label.setTextFormat(Qt.TextFormat.RichText)
+        self.result_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(self.result_label)
         self.status_label = QLabel("—")
         self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: #8a93a3;")
         self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        lay.addWidget(self.status_label)
+        rl.addWidget(self.status_label)
+        lay.addWidget(rg)
 
         # вкладки
         self.tabs = QTabWidget()
@@ -239,18 +351,30 @@ class PlacementPanel(QWidget):
         cl.setContentsMargins(0, 0, 0, 0)
         cl.addWidget(self.c_caption)
         cl.addWidget(self.c_table)
+        self.compare_table = _table(["Метод", "F до", "F после", "%", "Время, мс", "Итераций"])
+        ch = self.compare_table.horizontalHeader()
+        ch.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        ch.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.delta_table = _table([])
+        self.delta_table.setToolTip("−ΔF первой итерации pairs-matrix: положительное — перестановка "
+                                    "уменьшает F; «—» — недопустима")
         self.tabs.addTab(self.matrix_table, "Матрица R")
         self.tabs.addTab(self.steps_table, "Шаги")
         self.tabs.addTab(c_box, "c_i")
+        self.tabs.addTab(self.compare_table, "Сравнение")
+        self.tabs.addTab(self.delta_table, "Матрица ΔF")
+        self.tabs.setMinimumHeight(220)
         lay.addWidget(self.tabs, 3)
 
         self._param_widgets: list[QWidget] = [
-            self.rule_combo, self.lam_spin, self.grid_spin, self.metric_combo, self.rot_check,
-            self.pad_check, self.nets_table, self.power_button, self.all_nets_button]
+            self.rule_combo, self.lam_spin, self.grid_spin, self.edge_spin, self.spacing_spin,
+            self.metric_combo, self.rot_check, self.pad_check, self.nets_table, self.power_button,
+            self.all_nets_button, self.fp_table, self.first_combo]
 
         self.rule_combo.currentIndexChanged.connect(lambda _i: self._params_changed())
         self.lam_spin.valueChanged.connect(lambda _v: self._params_changed())
         self.nets_table.itemChanged.connect(lambda _it: self._params_changed())
+        self.fp_table.itemChanged.connect(self._on_fp_item_changed)
         self.heat_check.toggled.connect(lambda _on: self._update_overlay())
         self.power_button.clicked.connect(lambda _c=False: self.exclude_power())
         self.all_nets_button.clicked.connect(lambda _c=False: self.include_all_nets())
@@ -323,10 +447,79 @@ class PlacementPanel(QWidget):
         return {
             "rule": self.rule, "lam": self.lam_spin.value(), "weights": self._weights(),
             "ignore_nets": [glob.escape(n) for n in self.ignored_nets()],
-            "grid": self.grid_spin.value(), "metric": self.metric_combo.currentData(),
+            "grid": self.grid_spin.value(), "spacing": self.spacing_spin.value(),
+            "edge_margin": self.edge_spin.value(), "metric": self.metric_combo.currentData(),
             "pad_level": self.pad_check.isChecked(),
             "rotations": (0, 90, 180, 270) if self.rot_check.isChecked() else (0,),
+            "first_ref": self.first_combo.currentData() or None,
         }
+
+    def opt_params(self) -> dict[str, Any]:
+        """Параметры методов :mod:`~kicadfp.board.conn_optimize` (А, Б, С, метрика)."""
+        return {"grid": self.grid_spin.value(), "spacing": self.spacing_spin.value(),
+                "edge_margin": self.edge_spin.value(), "metric": self.metric_combo.currentData()}
+
+    # --- корпуса и закрепление ----------------------------------------------------------------
+    def _fill_fps(self) -> None:
+        """Таблица корпусов (флажок «Закреплён» = ``fp.locked``) и комбобокс первого элемента."""
+        t = self.fp_table
+        b = self.doc.board
+        fps = list(b.footprints) if b is not None else []
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        try:
+            if t.rowCount() != len(fps) or any(
+                    t.item(r, 1) is None or t.item(r, 1).text() != fp.ref for r, fp in enumerate(fps)):
+                t.setRowCount(len(fps))
+                for r, fp in enumerate(fps):
+                    chk = _item("")
+                    chk.setFlags(chk.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    t.setItem(r, 0, chk)
+                    t.setItem(r, 1, _item(fp.ref))
+                    t.setItem(r, 2, _item("", Qt.AlignmentFlag.AlignRight))
+                    t.setItem(r, 3, _item("", Qt.AlignmentFlag.AlignRight))
+            for r, fp in enumerate(fps):
+                st = Qt.CheckState.Checked if fp.locked else Qt.CheckState.Unchecked
+                if t.item(r, 0).checkState() != st:
+                    t.item(r, 0).setCheckState(st)
+                t.item(r, 2).setText(_fmt(fp.x, 2))
+                t.item(r, 3).setText(_fmt(fp.y, 2))
+        finally:
+            t.blockSignals(False)
+            t.setUpdatesEnabled(True)
+        c = self.first_combo
+        cur = c.currentData()
+        refs = [fp.ref for fp in fps if not fp.locked]
+        if [c.itemData(i) for i in range(1, c.count())] != refs:
+            c.blockSignals(True)
+            c.clear()
+            c.addItem("авто", None)
+            for ref in sorted(refs, key=cp.natural_key):
+                c.addItem(ref, ref)
+            i = c.findData(cur) if cur else 0
+            c.setCurrentIndex(max(0, i))
+            c.blockSignals(False)
+
+    def locked_refs(self) -> list[str]:
+        b = self.doc.board
+        return [fp.ref for fp in b.footprints if fp.locked] if b is not None else []
+
+    def set_locked(self, ref: str, on: bool) -> bool:
+        """Закрепить/открепить корпус ``ref`` (одна операция отмены); ``False`` — без изменений."""
+        b = self.doc.board
+        fp = next((f for f in b.footprints if f.ref == ref), None) if b is not None else None
+        if fp is None or bool(fp.locked) == on:
+            return False
+        self.doc.push_undo()
+        fp.locked = on
+        self.doc.touch()
+        return True
+
+    def _on_fp_item_changed(self, it: QTableWidgetItem) -> None:
+        if it.column() != 0:
+            return
+        ref = self.fp_table.item(it.row(), 1).text()
+        self.set_locked(ref, it.checkState() == Qt.CheckState.Checked)
 
     def _fill_nets(self) -> None:
         t = self.nets_table
@@ -422,7 +615,9 @@ class PlacementPanel(QWidget):
             return False
         k0 = self.step_count
         self.doc.push_undo()
+        t0 = time.perf_counter()
         action()
+        self._place_elapsed = time.perf_counter() - t0
         poses = board_poses(self._work)
         _apply_poses(self.doc.board, poses)
         self._states = {k: v for k, v in self._states.items() if k <= k0}
@@ -433,6 +628,7 @@ class PlacementPanel(QWidget):
         finally:
             self._applying = False
         self._refresh_session()
+        self._show_place_result()
         return True
 
     def step(self) -> cp.StepRecord | None:
@@ -469,13 +665,22 @@ class PlacementPanel(QWidget):
         self.placer = None
         self._work = None
         self._states = {}
+        self._opt_results = []
+        self._compare = []
+        self._place_md = ""
+        self._last_result = None
         self._fill_nets()
+        self._fill_fps()
         self._end()
+        self._fill_compare()
+        self._fill_delta(None)
+        self.result_label.setText("Действий ещё не было.")
         self._update_buttons()
 
     def _on_doc_changed(self) -> None:
         if self._applying:
             return
+        self._fill_fps()
         if self.placer is None:
             self._update_buttons()
             return
@@ -507,7 +712,10 @@ class PlacementPanel(QWidget):
         self.step_button.setEnabled(has and not done)
         self.run_button.setEnabled(has and not done)
         self.reset_button.setEnabled(self.placer is not None)
-        self.protocol_button.setEnabled(self.step_count > 0)
+        self.protocol_button.setEnabled(self.step_count > 0 or bool(self._place_md)
+                                        or bool(self._opt_results) or bool(self._compare))
+        for b in (*self.opt_buttons.values(), self.compare_button):
+            b.setEnabled(has)
 
     def _status_text(self) -> str:
         p = self.placer
@@ -537,6 +745,13 @@ class PlacementPanel(QWidget):
 
     def _fill_matrix(self, m: cp.ConnMatrix | None) -> None:
         t = self.matrix_table
+        t.setUpdatesEnabled(False)
+        try:
+            self._fill_matrix_impl(t, m)
+        finally:
+            t.setUpdatesEnabled(True)
+
+    def _fill_matrix_impl(self, t: QTableWidget, m: cp.ConnMatrix | None) -> None:
         t.clear()
         if m is None:
             t.setRowCount(0)
@@ -564,6 +779,13 @@ class PlacementPanel(QWidget):
 
     def _fill_steps(self) -> None:
         t = self.steps_table
+        t.setUpdatesEnabled(False)
+        try:
+            self._fill_steps_impl(t)
+        finally:
+            t.setUpdatesEnabled(True)
+
+    def _fill_steps_impl(self, t: QTableWidget) -> None:
         steps = self.placer.steps if self.placer else []
         t.setRowCount(len(steps))
         right = Qt.AlignmentFlag.AlignRight
@@ -627,13 +849,211 @@ class PlacementPanel(QWidget):
         if self.canvas is not None:
             self.canvas.set_overlay(self.overlay())
 
+    # --- улучшение размещения -----------------------------------------------------------------
+    def _opt_matrix(self) -> cp.ConnMatrix | None:
+        """Матрица R для оптимизации — с теми же λ, весами и исключёнными цепями, что и
+        размещение (матрица зависит только от цепей, считается один раз на действие)."""
+        if self.placer is not None:
+            return self.placer.matrix
+        return self._preview_matrix()
+
+    def _leave_session(self) -> None:
+        """Перед оптимизацией: запомнить протокол размещения и завершить сессию."""
+        if self.placer is not None:
+            if self.placer.steps:
+                self._place_md = cp.protocol_markdown(self.placer)
+            self.placer = None
+            self._work = None
+            self._states = {}
+            self._set_locked(False)
+            self._update_overlay()
+
+    def _apply_board(self, src: kb.Board) -> None:
+        """Перенести положения корпусов ``src`` в плату документа одной операцией отмены."""
+        self.doc.push_undo()
+        _apply_poses(self.doc.board, board_poses(src))
+        self._applying = True
+        try:
+            self.doc.touch()
+        finally:
+            self._applying = False
+        self._fill_fps()
+
+    def optimize(self, method: str) -> co.OptimizeResult | None:
+        """Улучшить размещение методом ``method`` (:data:`~kicadfp.board.conn_optimize.METHODS`);
+        результат переносится в документ одной операцией отмены."""
+        b = self.doc.board
+        if b is None:
+            return None
+        m = self._opt_matrix()
+        work = b.copy()
+        try:
+            res = co.optimize(work, method, matrix=m, **self.opt_params())
+        except ValueError as e:
+            self.show_error("Улучшение размещения", str(e))
+            return None
+        self._leave_session()
+        if res.moves:
+            self._apply_board(work)
+        self._opt_results.append(res)
+        self._show_opt_result(res)
+        if res.first_delta is not None:
+            self._fill_delta(res)
+        self._set_status(f"{_METHOD_NAMES[method]}: F {_fmt(res.F_before, 2)} → {_fmt(res.F_after, 2)}"
+                         + ("" if res.moves else " (улучшений нет)"))
+        return res
+
+    def compare_all(self) -> list[co.OptimizeResult]:
+        """«Сравнить все»: три метода на копиях платы; лучший результат применяется к плате
+        (одна операция отмены), таблица — во вкладке «Сравнение»."""
+        b = self.doc.board
+        if b is None:
+            return []
+        m = self._opt_matrix()
+        params = self.opt_params()
+        results: list[co.OptimizeResult] = []
+        best: tuple[float, kb.Board] | None = None
+        try:
+            for meth in co.METHODS:
+                work = b.copy()
+                r = co.optimize(work, meth, matrix=m, **params)
+                results.append(r)
+                if r.moves and (best is None or r.F_after < best[0] - 1e-9):
+                    best = (r.F_after, work)
+        except ValueError as e:
+            self.show_error("Улучшение размещения", str(e))
+            return []
+        self._leave_session()
+        if best is not None:
+            self._apply_board(best[1])
+        self._compare = results
+        self._fill_compare()
+        for r in results:
+            if r.first_delta is not None:
+                self._fill_delta(r)
+        win = min(results, key=lambda r: (r.F_after, r.elapsed_s))
+        self._show_opt_result(win, prefix=(f"Лучший метод: {_METHOD_NAMES[win.method]}" if best is not None
+                                           else "Сравнение: ни один метод не улучшил размещение"))
+        self.tabs.setCurrentWidget(self.compare_table)
+        self._set_status("Сравнение методов: " + "; ".join(
+            f"{r.method} {_fmt(r.improvement_pct, 2)} %" for r in results))
+        return results
+
+    # --- блок «Результат» ---------------------------------------------------------------------
+    def _set_result(self, title: str, rows: list[tuple[str, str]]) -> None:
+        html = f"<b>{title}</b><table cellspacing='0' cellpadding='1'>" + "".join(
+            f"<tr><td>{k}:&nbsp;</td><td><b>{v}</b></td></tr>" for k, v in rows) + "</table>"
+        self.result_label.setText(html)
+
+    def _show_place_result(self) -> None:
+        p = self.placer
+        if p is None:
+            return
+        f0, f1 = p.before_total_length, p.total_length()
+        pct = (f0 - f1) / f0 * 100 if f0 > 1e-9 else 0.0
+        m = p.matrix
+        n = len(m.refs)
+        pairs = sum(1 for i in range(n) for j in range(i + 1, n) if m.r[i][j] > 0)
+        rats = sum(e.length for e in self.doc.rats)
+        self._set_result(
+            f"Размещение: шаг {len(p.steps)}/{self.total_steps}",
+            [("Время", f"{self._place_elapsed * 1000:.1f} мс"),
+             ("F = Σ r·d", f"{_fmt(f0, 2)} → {_fmt(f1, 2)} ({_fmt(pct, 2)} %)"),
+             ("Длина резинок", f"{_fmt(p.before_ratsnest_length, 2)} → {_fmt(rats, 2)} мм"),
+             ("Связей", f"{pairs} пар r>0, {len(self.doc.rats)} резинок"),
+             ("Шагов", str(len(p.steps)))])
+
+    def _show_opt_result(self, r: co.OptimizeResult, prefix: str = "") -> None:
+        self._last_result = r
+        what = "сдвигов" if r.method == "local" else "перестановок"
+        self._set_result(
+            prefix or _METHOD_NAMES[r.method],
+            [("Метод", _METHOD_NAMES[r.method]),
+             ("Время", f"{r.elapsed_s * 1000:.1f} мс"),
+             ("F = Σ r·d", f"{_fmt(r.F_before, 2)} → {_fmt(r.F_after, 2)} "
+                           f"({_fmt(r.improvement_pct, 2)} %)"),
+             ("Длина резинок", f"{_fmt(r.ratsnest_before, 2)} → {_fmt(r.ratsnest_after, 2)} мм"),
+             ("Связей", f"{r.connections_count} пар r>0, {r.ratsnest_edges} резинок"),
+             (f"Число {what}", f"{len(r.moves)} (итераций {r.iterations}, вычислений {r.evaluations})")])
+
+    def _fill_compare(self) -> None:
+        t = self.compare_table
+        t.setUpdatesEnabled(False)
+        try:
+            t.setRowCount(len(self._compare))
+            best = min((r.F_after for r in self._compare), default=None)
+            bold = QFont(t.font())
+            bold.setBold(True)
+            right = Qt.AlignmentFlag.AlignRight
+            for row, r in enumerate(self._compare):
+                cells = [r.method, _fmt(r.F_before, 2), _fmt(r.F_after, 2),
+                         _fmt(r.improvement_pct, 2), f"{r.elapsed_s * 1000:.1f}", str(r.iterations)]
+                for c, text in enumerate(cells):
+                    it = _item(text, right if c else None)
+                    it.setToolTip(_METHOD_NAMES[r.method])
+                    if best is not None and abs(r.F_after - best) < 1e-9:
+                        it.setFont(bold)
+                    t.setItem(row, c, it)
+        finally:
+            t.setUpdatesEnabled(True)
+
+    def _fill_delta(self, r: co.OptimizeResult | None) -> None:
+        """Матрица −ΔF первой итерации pairs-matrix (только подвижные корпуса)."""
+        t = self.delta_table
+        t.setUpdatesEnabled(False)
+        try:
+            t.clear()
+            if r is None or r.first_delta is None or not r.movable:
+                t.setRowCount(0)
+                t.setColumnCount(0)
+                return
+            idx = {ref: i for i, ref in enumerate(r.refs)}
+            mv = r.movable
+            t.setRowCount(len(mv))
+            t.setColumnCount(len(mv))
+            t.setHorizontalHeaderLabels(mv)
+            t.verticalHeader().setVisible(True)
+            t.setVerticalHeaderLabels(mv)
+            for i, a in enumerate(mv):
+                for j, b in enumerate(mv):
+                    v = r.first_delta[idx[a]][idx[b]]
+                    it = _item("·" if a == b else ("—" if v is None else _fmt(v)),
+                               Qt.AlignmentFlag.AlignCenter)
+                    if a != b and v is not None and v > 1e-9:
+                        it.setBackground(QBrush(_HL))
+                    t.setItem(i, j, it)
+            t.horizontalHeader().setMinimumSectionSize(46)
+            t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        finally:
+            t.setUpdatesEnabled(True)
+
     # --- протокол -----------------------------------------------------------------------------
+    def protocol_text(self) -> str:
+        """Протокол Markdown: размещение (если было) + все оптимизации + сравнение методов."""
+        parts: list[str] = []
+        if self.placer is not None and self.placer.steps:
+            parts.append(cp.protocol_markdown(self.placer))
+        elif self._place_md:
+            parts.append(self._place_md)
+        for r in self._opt_results:
+            parts.append(co.protocol_markdown(r))
+        if self._compare:
+            parts.append("# Сравнение методов улучшения размещения\n\n" + co.compare_markdown(self._compare))
+            parts += [co.protocol_markdown(r) for r in self._compare]
+        if not parts:
+            raise ValueError("ни размещения, ни оптимизации ещё не было")
+        return "\n".join(parts)
+
     def save_protocol(self, path: str | PathLike[str]) -> Path:
-        """Записать протокол шагов: ``.csv`` — таблица (``;``), иначе Markdown."""
-        if self.placer is None or not self.placer.steps:
-            raise ValueError("шагов размещения ещё не было")
+        """Записать протокол: ``.csv`` — таблица шагов размещения (``;``), иначе Markdown
+        (размещение + оптимизация)."""
         p = Path(path).expanduser()
-        text = cp.protocol_csv(self.placer) if p.suffix.lower() == ".csv" else cp.protocol_markdown(self.placer)
+        if p.suffix.lower() == ".csv":
+            if self.placer is None or not self.placer.steps:
+                raise ValueError("шагов размещения ещё не было (CSV — только для шагов размещения)")
+            text = cp.protocol_csv(self.placer)
+        else:
+            text = self.protocol_text()
         p.write_text(text, encoding="utf-8")
         return p
 

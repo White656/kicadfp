@@ -1037,12 +1037,23 @@ class WorkspaceWindow(QMainWindow):
         tabs.setTabText(i, f"{name} *" if modified else name)
         tabs.setTabToolTip(i, (str(path) if path else "не сохранён") +
                            (" — изменён" if modified else ""))
-        tabs.setTabIcon(i, make_icon(kind, self._theme, checked_accent=False, sizes=(16, 24)))
-        btn = tabs.tabBar().tabButton(i, QTabBar.ButtonPosition.RightSide)
-        if isinstance(btn, QToolButton):
-            btn.setIcon(make_icon("close", self._theme, sizes=(12, 16)))
+        # значки рисуются заново только при смене темы (вкладка обновляется на каждую правку)
+        if tabs.tabBar().tabData(i) != self._theme:
+            tabs.setTabIcon(i, self._cached_icon(kind, False, (16, 24)))
+            btn = tabs.tabBar().tabButton(i, QTabBar.ButtonPosition.RightSide)
+            if isinstance(btn, QToolButton):
+                btn.setIcon(self._cached_icon("close", True, (12, 16)))
+            tabs.tabBar().setTabData(i, self._theme)
         if child is self._active:
             self._update_title()
+
+    def _cached_icon(self, kind: str, accent: bool, sizes: tuple[int, ...]) -> Any:
+        cache = self.__dict__.setdefault("_icon_cache", {})
+        key = (kind, self._theme, accent, sizes)
+        icon = cache.get(key)
+        if icon is None:
+            icon = cache[key] = make_icon(kind, self._theme, checked_accent=accent, sizes=sizes)
+        return icon
 
     def _update_title(self) -> None:
         child = self._active

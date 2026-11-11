@@ -30,7 +30,7 @@ from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QKeyEvent, QMouseEvent, QPainter,
-                           QPen, QPolygonF, QWheelEvent)
+                           QPen, QPixmap, QPolygonF, QWheelEvent)
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .. import board as kb
@@ -154,7 +154,13 @@ class BoardCanvas(QWidget):
         self.setMinimumSize(320, 240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self.doc.changed.connect(self.update)
+        #: Кеш статичного слоя (сетка, контур, медь, шелкография): pixmap и его ключ.
+        self._static_pm: QPixmap | None = None
+        self._static_key: tuple | None = None
+        self._gen = 0
+        #: Связи, которые автотрассировка не развела (подсвечиваются до следующей правки).
+        self.failed: list[Any] = []
+        self.doc.changed.connect(self._on_changed)
         self.doc.selection_changed.connect(self._on_selection)
         self.doc.drc_changed.connect(self.update)
         self.doc.loaded.connect(self._on_loaded)
@@ -227,8 +233,24 @@ class BoardCanvas(QWidget):
         self._outline_added = 0
         self.hl_net = 0
         self._drag = None
+        self.failed = []
         self._auto_fit = True
         self.fit()
+
+    def _on_changed(self) -> None:
+        self.failed = []
+        self.invalidate_cache()
+        self.update()
+
+    def set_failed(self, edges: list[Any]) -> None:
+        """Подсветить неразведённые связи (:class:`RatEdge`); пустой список — снять."""
+        self.failed = list(edges)
+        self.update()
+
+    def invalidate_cache(self) -> None:
+        """Сбросить кеш статичного слоя (модель изменилась мимо ``doc.changed``)."""
+        self._gen += 1
+        self._static_pm = None
 
     def _on_selection(self, sel: Sel | None) -> None:
         self.hl_net = sel.net if sel else 0
@@ -596,7 +618,8 @@ class BoardCanvas(QWidget):
             if abs(nx - fp.x) > 1e-12 or abs(ny - fp.y) > 1e-12:
                 fp.x, fp.y = nx, ny
                 self._drag["moved"] = True
-                self.doc.touch(mark=False)
+                self.doc.touch_deferred()   # связи и DRC — с задержкой, не на каждое движение
+                self.update()
             return
         if self.route or self._tool in ("route", "outline"):
             self.update()
@@ -679,6 +702,14 @@ class BoardCanvas(QWidget):
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         return pen
 
+    @staticmethod
+    def _cpen(color: QColor, pixels: float) -> QPen:
+        """Косметическое перо толщиной ``pixels`` экранных пикселей (рисуется быстрее
+        геометрического, особенно пунктиром)."""
+        pen = QPen(color, pixels)
+        pen.setCosmetic(True)
+        return pen
+
     def _fill_shape(self, p: QPainter, sh: bm.Shape, color: QColor) -> None:
         brush = QBrush(color)
         if sh.kind == "circle":
@@ -728,35 +759,74 @@ class BoardCanvas(QWidget):
         p.setPen(QPen(_qc("grid", 0.22), 1.5))
         p.drawPoints(QPolygonF(pts))
 
+    def _cache_key(self, b: kb.Board) -> tuple:
+        ov = self.overlay
+        ov_sig = None
+        if ov is not None and ov.show_heat and ov.heat:
+            ov_sig = (id(ov), hash(tuple(ov.heat)), ov.cell, ov.best)
+        drag = id(self._drag["fp"]) if self._drag else 0
+        dpr = self.devicePixelRatioF()
+        return (self._gen, id(b), len(b.tracks), len(b.vias), len(b.footprints), len(b.edges),
+                self.width(), self.height(), dpr, self.scale, self.ox, self.oy, self._grid,
+                self._layer, tuple(sorted(self.show_layers.items())), self.hl_net, ov_sig, drag)
+
+    def _render_static(self, b: kb.Board, key: tuple) -> QPixmap:
+        dpr = self.devicePixelRatioF()
+        pm = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(_qc("bg"))
+        q = QPainter(pm)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._draw_grid(q)
+        q.scale(self.scale, self.scale)
+        q.translate(-self.ox, -self.oy)
+        skip = self._drag["fp"] if self._drag else None
+        fps = [fp for fp in b.footprints if fp is not skip]
+        self._draw_static(q, b, 1.0 / self.scale, fps, full=True)
+        q.end()
+        self._static_pm, self._static_key = pm, key
+        return pm
+
     def paintEvent(self, event: Any) -> None:  # noqa: N802
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), _qc("bg"))
         b = self.board
         if b is None:
+            p.fillRect(self.rect(), _qc("bg"))
             p.setPen(_qc("#9aa1ad"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
                        "Откройте плату KiCad: Файл — Открыть плату… (.brd или .kicad_pcb)")
             return
-        self._draw_grid(p)
+        key = self._cache_key(b)
+        pm = self._static_pm if self._static_key == key and self._static_pm is not None \
+            else self._render_static(b, key)
+        p.drawPixmap(0, 0, pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.save()
         p.scale(self.scale, self.scale)
         p.translate(-self.ox, -self.oy)
         px = 1.0 / self.scale
-        self._draw_board(p, b, px)
+        if self._drag:
+            self._draw_static(p, b, px, [self._drag["fp"]], full=False)
+        self._draw_dynamic(p, b, px)
         p.restore()
         self._draw_heat_legend(p)
         p.end()
 
     def _draw_board(self, p: QPainter, b: kb.Board, px: float) -> None:
+        """Нарисовать плату целиком без кеша (в мировых координатах)."""
+        self._draw_static(p, b, px, list(b.footprints), full=True)
+        self._draw_dynamic(p, b, px)
+
+    def _draw_static(self, p: QPainter, b: kb.Board, px: float, fps: list, full: bool) -> None:
+        """Статичный слой: контур, тепловая карта, дорожки и переходы (``full``), площадки,
+        отверстия, шелкография, надписи и рамки блокировки корпусов ``fps``."""
         sh = self.show_layers
-        # контур
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(self._pen(_qc("edge"), 0.1))
-        for e in b.edges:
-            p.setPen(self._pen(_qc("edge"), e.w or 0.1))
-            self._path_gfx(p, e)
-        self._draw_heat(p)
+        if full:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for e in b.edges:
+                p.setPen(self._pen(_qc("edge"), e.w or 0.1))
+                self._path_gfx(p, e)
+            self._draw_heat(p)
         hl = self.hl_net
         order = ("B", "F") if self._layer == "F" else ("F", "B")
         for L in order:
@@ -765,12 +835,12 @@ class BoardCanvas(QWidget):
             p.setOpacity(0.45 if L != self._layer else 1.0)
             base = _qc(L)
             light = _qc(_LIGHT[L])
-            for t in b.tracks:
+            for t in (b.tracks if full else ()):
                 if t.layer == L:
                     p.setPen(self._pen(light if hl and t.net == hl else base, t.w))
                     for s0, s1 in bm.track_pieces(t):
                         p.drawLine(QPointF(*s0), QPointF(*s1))
-            for fp in b.footprints:
+            for fp in fps:
                 for pad in fp.pads:
                     if L in pad.layers:
                         col = light if hl and pad.net == hl else base
@@ -779,12 +849,12 @@ class BoardCanvas(QWidget):
             p.setOpacity(1.0)
         # отверстия и переходы
         bg = _qc("bg")
-        for fp in b.footprints:
+        for fp in fps:
             for pad in fp.pads:
                 h = bm.pad_hole_shape(fp, pad)
                 if h is not None:
                     self._fill_shape(p, h, bg if pad.layers else _qc("nohole"))
-        for v in b.vias:
+        for v in (b.vias if full else ()):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(_qc("sel") if hl and v.net == hl else _qc("via"))
             p.drawEllipse(QPointF(v.x, v.y), v.dia / 2, v.dia / 2)
@@ -794,7 +864,7 @@ class BoardCanvas(QWidget):
         # шелкография и надписи
         p.setBrush(Qt.BrushStyle.NoBrush)
         if sh["silk"]:
-            for fp in b.footprints:
+            for fp in fps:
                 p.save()
                 p.translate(fp.x, fp.y)
                 p.rotate(-fp.rot)
@@ -807,7 +877,7 @@ class BoardCanvas(QWidget):
                 p.restore()
             p.setOpacity(1.0)
         if sh["ref"]:
-            for fp in b.footprints:
+            for fp in fps:
                 for t in fp.texts:
                     if t.hidden or not t.text or t.size * self.scale < 5:
                         continue
@@ -827,27 +897,47 @@ class BoardCanvas(QWidget):
                     p.drawText(QPointF(-w / 2, fm.ascent() / 2 - fm.descent() / 2), t.text)
                     p.restore()
         # заблокированные корпуса
-        for fp in b.footprints:
+        for fp in fps:
             if fp.locked:
                 x0, y0, x1, y1 = bm.fp_bbox(fp)
-                pen = self._pen(_qc("edge", 0.5), px)
+                pen = self._cpen(_qc("edge", 0.5), 1)
                 pen.setStyle(Qt.PenStyle.CustomDashLine)
                 pen.setDashPattern([4, 3])
                 p.setPen(pen)
                 p.drawRect(QRectF(x0 - 0.3, y0 - 0.3, x1 - x0 + 0.6, y1 - y0 + 0.6))
+                # значок замка в левом верхнем углу: дужка + корпус
+                s = max(0.6, 10 * px)
+                lx, ly = x0 - 0.3, y0 - 0.3 - s * 1.2
+                p.setPen(self._pen(_qc("edge", 0.9), px * 1.5))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawArc(QRectF(lx + s * 0.2, ly, s * 0.6, s * 0.7), 0, 180 * 16)
+                p.setBrush(_qc("edge", 0.9))
+                p.drawRect(QRectF(lx, ly + s * 0.35, s, s * 0.65))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_dynamic(self, p: QPainter, b: kb.Board, px: float) -> None:
+        """Изменчивый слой поверх кеша: связи, рамки оверлея, выделение, DRC, предпросмотр."""
+        sh = self.show_layers
         # связи
         if sh["rats"] and self.doc.rats:
             p.setOpacity(0.85)
-            p.setPen(self._pen(_qc("rats"), px))
+            p.setPen(self._cpen(_qc("rats"), 1))
             for e in self.doc.rats:
                 p.drawLine(QPointF(e.a.x, e.a.y), QPointF(e.b.x, e.b.y))
             p.setOpacity(1.0)
+        if self.failed:
+            p.setPen(self._cpen(_qc("warn", 0.9), 3))
+            r = 5 * px
+            for e in self.failed:
+                p.drawLine(QPointF(e.a.x, e.a.y), QPointF(e.b.x, e.b.y))
+                for q in (e.a, e.b):
+                    p.drawEllipse(QPointF(q.x, q.y), r, r)
         self._draw_overlay_frames(p, b, px)
         self._draw_selection(p, px)
         # DRC
         if self.doc.drc:
             r = 6 * px
-            p.setPen(self._pen(_qc("warn"), 2 * px))
+            p.setPen(self._cpen(_qc("warn"), 2))
             for m in self.doc.drc:
                 p.drawLine(QPointF(m.x - r, m.y - r), QPointF(m.x + r, m.y + r))
                 p.drawLine(QPointF(m.x + r, m.y - r), QPointF(m.x - r, m.y + r))
@@ -892,7 +982,7 @@ class BoardCanvas(QWidget):
             if fp is None:
                 return
             x0, y0, x1, y1 = bm.fp_bbox(fp)
-            pen = self._pen(QColor(color), width)
+            pen = self._cpen(QColor(color), width * self.scale)
             if dash:
                 pen.setStyle(Qt.PenStyle.CustomDashLine)
                 pen.setDashPattern([3, 2])
@@ -944,7 +1034,7 @@ class BoardCanvas(QWidget):
         s = self.doc.selected
         if not s:
             return
-        pen = self._pen(_qc("sel"), 2 * px)
+        pen = self._cpen(_qc("sel"), 2)
         pen.setStyle(Qt.PenStyle.CustomDashLine)
         pen.setDashPattern([2.5, 1.5])
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -987,7 +1077,7 @@ class BoardCanvas(QWidget):
         elif self._tool == "route":
             cross = self._snap_pt(*mouse)
         if cross is not None:
-            p.setPen(self._pen(_qc("sel"), px))
+            p.setPen(self._cpen(_qc("sel"), 1))
             r = 8 * px
             p.drawLine(QPointF(cross[0] - r, cross[1]), QPointF(cross[0] + r, cross[1]))
             p.drawLine(QPointF(cross[0], cross[1] - r), QPointF(cross[0], cross[1] + r))

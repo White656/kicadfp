@@ -29,9 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QCursor
 from PySide6.QtGui import (QAction, QActionGroup, QCloseEvent, QDragEnterEvent, QDropEvent,
                            QKeySequence)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QToolTip, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QHeaderView, QLabel, QListWidget, QMainWindow, QMessageBox, QPushButton,
                                QStackedWidget, QTableWidget, QTableWidgetItem, QToolBar,
@@ -426,9 +427,9 @@ class BoardWindow(QMainWindow):
         self.act_via = a("Переход", self.place_via, hint_key="V",
                          tip="Поставить переход и сменить слой (во время трассировки)")
         self.act_auto = a("Автотрассировка без Power", lambda: self.autoroute(("Power",)),
-                          tip="Развести все цепи, кроме класса Power")
+                          "Ctrl+R", "Развести все цепи, кроме класса Power (Ctrl+R)")
         self.act_auto_all = a("Автотрассировка всего", lambda: self.autoroute(()),
-                              tip="Развести все цепи")
+                              "Ctrl+Shift+R", "Развести все цепи (Ctrl+Shift+R)")
         self.act_clear_tracks = a("Удалить все дорожки", self.clear_tracks,
                                   tip="Удалить все дорожки и переходы (можно отменить)")
         self.act_outline_rect = a("Контур: прямоугольник…", self.outline_rect_interactive,
@@ -592,7 +593,7 @@ class BoardWindow(QMainWindow):
         self.hint_label = QLabel("")
         sb.addPermanentWidget(self.coords_label)
         sb.addPermanentWidget(self.layer_label)
-        sb.addPermanentWidget(self.hint_label, 1)
+        sb.addPermanentWidget(self.hint_label)  # без растяжения: иначе временные сообщения (итог автотрассировки) не видны
 
     def _connect(self) -> None:
         d, c = self._doc, self.canvas
@@ -973,27 +974,54 @@ class BoardWindow(QMainWindow):
 
     # --- трассировка --------------------------------------------------------------------------
     def autoroute(self, skip: Sequence[str] = ("Power",)) -> Any:
-        """Автотрассировка (``skip`` — классы цепей, которые пропускаются)."""
+        """Автотрассировка (``skip`` — классы цепей, которые пропускаются). Итог — в строке
+        состояния и всплывающей подсказке; неразведённые связи подсвечиваются на канве."""
         if self.board is None:
+            self.status("Автотрассировка: нет открытой платы")
             return None
         self.canvas.end_interaction()
+        self.canvas.set_failed([])
         self._doc.push_undo()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         self.status("Автотрассировка…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            res = kb.autoroute(self.board, skip_classes=tuple(skip))
-        except Exception as e:  # noqa: BLE001 — ошибка ядра не должна ронять окно
+            try:
+                res = kb.autoroute(self.board, skip_classes=tuple(skip))
+            except Exception as e:  # noqa: BLE001 — ошибка ядра не должна ронять окно
+                self._doc.cancel_undo(restore=True)
+                self.status(f"Автотрассировка: ошибка — {e}", 10000)
+                self.show_error("Автотрассировка", str(e))
+                return None
+            if not res.ok:
+                self._doc.cancel_undo()
+            self._doc.touch(mark=res.ok > 0)
+        finally:
             QApplication.restoreOverrideCursor()
-            self._doc.cancel_undo(restore=True)
-            self.show_error("Автотрассировка", str(e))
-            return None
-        QApplication.restoreOverrideCursor()
-        if not res.ok:
-            self._doc.cancel_undo()
-        self._doc.touch(mark=res.ok > 0)
-        self.status(f"Автотрассировка: разведено {res.ok} из {res.total}"
-                    + (f", не удалось {len(res.failed)}" if res.failed else ""), 8000)
+        text = self.autoroute_summary(res, skip)
+        self.last_autoroute_text = text
+        self.canvas.set_failed(res.failed)
+        self.status(text, 10000)
+        if self.isVisible():
+            QToolTip.showText(QCursor.pos(), text)
         return res
+
+    def autoroute_summary(self, res: Any, skip: Sequence[str] = ()) -> str:
+        """Текст итога автотрассировки: «разведено N из M, не удалось: …»."""
+        if res.total == 0:
+            return ("Автотрассировка: разводить нечего — все связи уже разведены"
+                    + (f" (пропущены классы: {', '.join(skip)})" if skip else ""))
+        text = f"Автотрассировка: разведено {res.ok} из {res.total}"
+        if res.failed:
+            b = self.board
+            items = []
+            for e in res.failed[:6]:
+                name = (b.net_name(e.net) if b is not None else "") or f"цепь {e.net}"
+                ends = " — ".join(r for r in (getattr(getattr(x, "item", None), "ref", "") or ""
+                                              for x in (e.a, e.b)) if r)
+                items.append(f"{name}" + (f" {ends}" if ends else "") + f" ({res.reason(e)})")
+            more = f" и ещё {len(res.failed) - 6}" if len(res.failed) > 6 else ""
+            text += ", не удалось: " + "; ".join(items) + more
+        return text
 
     def clear_tracks(self) -> bool:
         b = self.board

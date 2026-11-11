@@ -523,8 +523,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="шаг сетки позиций, мм (по умолчанию 1.27)")
     sp.add_argument("--spacing", type=float, default=1.0, metavar="ММ",
                     help="зазор между корпусами, мм (по умолчанию 1)")
-    sp.add_argument("--edge-margin", type=float, default=0.5, metavar="ММ",
-                    help="отступ от контура, мм (по умолчанию 0.5)")
+    sp.add_argument("--edge-margin", "--edge", dest="edge_margin", type=float, default=0.5,
+                    metavar="ММ", help="А — отступ от контура, мм (по умолчанию 0.5)")
     sp.add_argument("--metric", choices=("euclid", "manhattan"), default="euclid",
                     help="расстояние: euclid (по умолчанию) или manhattan")
     sp.add_argument("--pad-level", action="store_true",
@@ -539,6 +539,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="не учитывать цепи, соединяющие больше N корпусов")
     sp.add_argument("--protocol", metavar="ФАЙЛ",
                     help="протокол размещения: .md (Markdown) или .csv")
+    sp.add_argument("--optimize", action="append", metavar="МЕТОД",
+                    choices=("local", "pairs-classic", "pairs-matrix"),
+                    help="после размещения улучшить его: local (сдвиги на шаг сетки С), "
+                         "pairs-classic (парные перестановки, полный пересчёт F), pairs-matrix "
+                         "(перестановки через матрицу приращений); можно несколько раз — "
+                         "методы применяются по очереди")
     return parser
 
 
@@ -2350,9 +2356,20 @@ def _cmd_place(ns: argparse.Namespace, extras: list[str]) -> int:
     _out(f"Σ r_ij·d_ij: {result.before_total_length:.3f} -> {result.total_length:.3f}")
     _out(f"длина линий связей, мм: {result.before_ratsnest_length:.3f} -> "
          f"{result.ratsnest_length:.3f}")
+    opt_texts: list[str] = []
+    if ns.optimize:
+        from .board import conn_optimize as _co
+        for meth in ns.optimize:
+            res = _co.optimize(board, meth, matrix=result.matrix, grid=ns.grid,
+                               spacing=ns.spacing, edge_margin=ns.edge_margin, metric=ns.metric,
+                               fixed_refs=split(ns.fixed))
+            _out(f"{meth}: F {res.F_before:.3f} -> {res.F_after:.3f} "
+                 f"({res.improvement_pct:.2f} %), действий {len(res.moves)}, "
+                 f"{res.elapsed_s * 1000:.1f} мс")
+            opt_texts.append(_co.protocol_markdown(res))
     if ns.protocol:
         text = (_cp.protocol_csv(result) if ns.protocol.lower().endswith(".csv")
-                else _cp.protocol_markdown(result))
+                else "\n".join([_cp.protocol_markdown(result)] + opt_texts))
         Path(ns.protocol).write_text(text, encoding="utf-8")
     if ns.output:
         _bio.save(board, ns.output)

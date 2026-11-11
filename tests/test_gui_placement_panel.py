@@ -11,6 +11,7 @@ import shutil
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
+from PySide6.QtCore import Qt  # noqa: E402
 
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
@@ -190,3 +191,62 @@ def test_new_board_ends_session(win, panel, tmp_path):
     shutil.copy(BRD, path)
     assert win.open_board(path)
     assert not panel.active and win.canvas.overlay is None
+
+
+def test_abc_params_and_lock_sync(win, panel):
+    panel.edge_spin.setValue(1.0)
+    panel.spacing_spin.setValue(2.0)
+    panel.grid_spin.setValue(0.5)
+    o = panel.options()
+    assert (o["edge_margin"], o["spacing"], o["grid"]) == (1.0, 2.0, 0.5)
+    assert panel.opt_params()["spacing"] == 2.0
+    refs = [panel.fp_table.item(r, 1).text() for r in range(panel.fp_table.rowCount())]
+    assert set(refs) == {fp.ref for fp in win.board.footprints}
+    # флажок в таблице -> fp.locked, одна операция отмены
+    r = refs.index("R1")
+    panel.fp_table.item(r, 0).setCheckState(Qt.CheckState.Checked)
+    assert "R1" in panel.locked_refs() and panel.total_steps == 1
+    assert panel.first_combo.findData("R1") < 0
+    win.undo()
+    assert "R1" not in panel.locked_refs()
+    assert panel.fp_table.item(r, 0).checkState() == Qt.CheckState.Unchecked
+    # действие окна «Заблокировать» синхронизирует таблицу
+    fp = next(f for f in win.board.footprints if f.ref == "R1")
+    win.document.select(Sel("fp", fp))
+    assert win.toggle_lock()
+    assert panel.fp_table.item(r, 0).checkState() == Qt.CheckState.Checked
+    # первый элемент
+    panel.fp_table.item(r, 0).setCheckState(Qt.CheckState.Unchecked)
+    panel.first_combo.setCurrentIndex(panel.first_combo.findData("R1"))
+    assert panel.step().ref == "R1"
+
+
+def test_optimize_buttons_compare_and_protocol(win, panel, tmp_path):
+    panel.run_all()
+    res = panel.optimize("pairs-matrix")
+    assert res is not None and not panel.active
+    assert "F = Σ r·d" in panel.result_label.text() and "мс" in panel.result_label.text()
+    results = panel.compare_all()
+    assert [r.method for r in results] == ["local", "pairs-classic", "pairs-matrix"]
+    assert panel.compare_table.rowCount() == 3
+    assert panel.delta_table.rowCount() == len(results[2].movable)
+    out = panel.save_protocol(tmp_path / "p.md")
+    text = out.read_text(encoding="utf-8")
+    assert "DD1" in text and "Сравнение методов" in text and "через матрицы" in text
+    assert panel.protocol_button.isEnabled()
+
+
+def test_optimize_one_undo(win, panel):
+    fp = next(f for f in win.board.footprints if f.ref == "DD1")
+    win.document.select(Sel("fp", fp))
+    win.set_footprint_pose(fp.x + 7.62, fp.y + 5.08, fp.rot)
+    before = board_poses(win.board)
+    n_undo = len(win.document._undo)
+    res = panel.optimize("local")
+    if res.moves:
+        assert board_poses(win.board) != before
+        assert len(win.document._undo) == n_undo + 1
+        win.undo()
+        assert board_poses(win.board) == before
+    else:
+        assert len(win.document._undo) == n_undo

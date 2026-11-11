@@ -40,6 +40,11 @@ class AutorouteResult:
     ok: int
     failed: list[RatEdge]
     total: int
+    #: Причины неудач: ``id(связи) -> текст`` (для подсказки в интерфейсе).
+    reasons: dict[int, str] = field(default_factory=dict)
+
+    def reason(self, e: RatEdge) -> str:
+        return self.reasons.get(id(e), "путь не найден")
 
 
 @dataclass
@@ -72,8 +77,28 @@ class _Grid:
         self.ny = int(math.ceil((bb[3] - self.y0) / res)) + 1
         self.n = self.nx * self.ny
 
-    def mark(self, arrs: list[bytearray], sh: Shape, d: float) -> None:
-        """Пометить клетки, центр которых ближе ``d`` к фигуре."""
+    def key(self) -> tuple:
+        return (self.x0, self.y0, self.nx, self.ny, self.res)
+
+    def mark(self, arrs: list[bytearray], sh: Shape, d: float, cache: Optional[dict] = None) -> None:
+        """Пометить клетки, центр которых ближе ``d`` к фигуре (``cache`` — уже посчитанные
+        наборы клеток ``(фигура, d) -> клетки``; сетка у всех связей одной платы одна)."""
+        if cache is not None:
+            ck = (sh, round(d, 9))
+            cells = cache.get(ck)
+            if cells is None:
+                cells = cache[ck] = self._cells(sh, d)
+            for a in arrs:
+                for k in cells:
+                    a[k] = 1
+            return
+        cells = self._cells(sh, d)
+        for a in arrs:
+            for k in cells:
+                a[k] = 1
+
+    def _cells(self, sh: Shape, d: float) -> tuple[int, ...]:
+        out: list[int] = []
         b = shape_bbox(sh)
         res = self.res
         i0 = max(0, int(math.floor((b[0] - d - self.x0) / res)))
@@ -84,9 +109,8 @@ class _Grid:
             y = self.y0 + j * res
             for i in range(i0, i1 + 1):
                 if _pt_shape_dist(self.x0 + i * res, y, sh) < d - 1e-9:
-                    k = j * self.nx + i
-                    for a in arrs:
-                        a[k] = 1
+                    out.append(j * self.nx + i)
+        return tuple(out)
 
 
 def _obstacles(board: Board, net: int) -> list[_Obstacle]:
@@ -143,8 +167,12 @@ def _verify(board: Board, net: int, tracks: list[Track], vias: list[Via], obs: l
 
 
 def route_connection(board: Board, e: RatEdge, *, res: float = 0.25, via_cost: float = 12.0,
-                     margin: float = MARGIN, max_iter: int = 600000, retries: int = 5) -> Optional[RouteResult]:
-    """Проложить одну связь ``e`` (:class:`RatEdge`); ``None`` — путь не найден."""
+                     margin: float = MARGIN, max_iter: int = 600000, retries: int = 5,
+                     cache: Optional[dict] = None) -> Optional[RouteResult]:
+    """Проложить одну связь ``e`` (:class:`RatEdge`); ``None`` — путь не найден.
+
+    ``cache`` — общий словарь растра препятствий для серии связей одной платы (ускоряет
+    :func:`autoroute`; между изменениями правил/сетки его нужно сбрасывать)."""
     net = e.net
     cls = board.class_of_net(net)
     w = cls.width
@@ -155,7 +183,8 @@ def route_connection(board: Board, e: RatEdge, *, res: float = 0.25, via_cost: f
     extra: dict[int, float] = {}
     eb = edge_bbox(board)
     for _attempt in range(retries + 1):
-        r = _route_once(board, e, obs, extra, res, via_cost, margin, max_iter, w, vr, clr_all, bb, eb, cls)
+        r = _route_once(board, e, obs, extra, res, via_cost, margin, max_iter, w, vr, clr_all, bb, eb, cls,
+                        cache)
         if r is None:
             return None
         bad = _verify(board, net, r.tracks, r.vias, obs)
@@ -168,17 +197,30 @@ def route_connection(board: Board, e: RatEdge, *, res: float = 0.25, via_cost: f
 
 def _route_once(board: Board, e: RatEdge, obs: list[_Obstacle], extra: dict[int, float], res: float,
                 via_cost: float, margin: float, max_iter: int, w: float, vr: float, clr_all: float,
-                bb, eb, cls) -> Optional[RouteResult]:
+                bb, eb, cls, cache: Optional[dict] = None) -> Optional[RouteResult]:
     G = _Grid(bb, res)
+    if cache is not None:
+        cache = cache.setdefault(G.key(), {})
     blk = {"F": bytearray(G.n), "B": bytearray(G.n)}
     vblk = bytearray(G.n)
     for o in obs:
         add = extra.get(o.key, 0.0)
         arrs = [blk[l] for l in o.layers if l in blk]
-        G.mark(arrs, o.shape, clr_all + w / 2 + margin + add)
-        G.mark([vblk], o.shape, clr_all + vr + margin + add)
-    if eb:
+        G.mark(arrs, o.shape, clr_all + w / 2 + margin + add, cache)
+        G.mark([vblk], o.shape, clr_all + vr + margin + add, cache)
+    band_key = ("band", eb, round(clr_all + w / 2 + margin, 9), round(clr_all + vr + margin, 9))
+    if eb and cache is not None and band_key in cache:
+        bt, bv = cache[band_key]
+        for l in ("F", "B"):
+            a = blk[l]
+            for k in bt:
+                a[k] = 1
+        for k in bv:
+            vblk[k] = 1
+    elif eb:
         band_t, band_v = clr_all + w / 2 + margin, clr_all + vr + margin
+        bt_l: list[int] = []
+        bv_l: list[int] = []
         for j in range(G.ny):
             y = G.y0 + j * res
             for i in range(G.nx):
@@ -188,8 +230,12 @@ def _route_once(board: Board, e: RatEdge, obs: list[_Obstacle], extra: dict[int,
                 if d < band_t:
                     blk["F"][k] = 1
                     blk["B"][k] = 1
+                    bt_l.append(k)
                 if d < band_v:
                     vblk[k] = 1
+                    bv_l.append(k)
+        if cache is not None:
+            cache[band_key] = (tuple(bt_l), tuple(bv_l))
 
     A, Bp = (e.a.x, e.a.y), (e.b.x, e.b.y)
     si, sj = int(round((A[0] - G.x0) / res)), int(round((A[1] - G.y0) / res))
@@ -347,13 +393,20 @@ def autoroute(board: Board, *, skip_classes: tuple[str, ...] | list[str] = (), n
     todo = [x for x in edges if board.class_of_net(x.net).name not in skip and (net is None or x.net == net)]
     todo.sort(key=lambda x: x.length)
     failed: list[RatEdge] = []
+    reasons: dict[int, str] = {}
     ok = 0
+    cache: dict = {}
+    eb = edge_bbox(board)
     for x in todo:
-        r = route_connection(board, x, res=res, via_cost=via_cost)
+        if eb and not all(eb[0] <= p.x <= eb[2] and eb[1] <= p.y <= eb[3] for p in (x.a, x.b)):
+            failed.append(x)
+            reasons[id(x)] = "площадка вне контура платы"
+            continue
+        r = route_connection(board, x, res=res, via_cost=via_cost, cache=cache)
         if r is None:
             failed.append(x)
             continue
         board.tracks.extend(r.tracks)
         board.vias.extend(r.vias)
         ok += 1
-    return AutorouteResult(ok, failed, len(todo))
+    return AutorouteResult(ok, failed, len(todo), reasons)

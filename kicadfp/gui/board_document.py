@@ -21,16 +21,18 @@ from os import PathLike
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .. import board as kb
 
-__all__ = ["BoardDocument", "Sel", "UNDO_LIMIT", "DRC_AUTO_LIMIT"]
+__all__ = ["BoardDocument", "Sel", "UNDO_LIMIT", "DRC_AUTO_LIMIT", "TOUCH_DELAY_MS"]
 
 #: Наибольшее число снимков отмены.
 UNDO_LIMIT = 100
 #: Если проверка DRC длится дольше, секунд, она не пересчитывается после каждой правки.
 DRC_AUTO_LIMIT = 0.3
+#: Задержка пересчёта связей/DRC при перетаскивании (:meth:`BoardDocument.touch_deferred`), мс.
+TOUCH_DELAY_MS = 100
 
 
 @dataclass
@@ -74,6 +76,11 @@ class BoardDocument(QObject):
         #: Результат DRC (``None`` — не запускалась или устарел).
         self.drc: list[kb.DrcError] | None = None
         self._drc_time = 0.0
+        #: Отложенный пересчёт (перетаскивание): один на серию движений мыши.
+        self._touch_timer = QTimer(self)
+        self._touch_timer.setSingleShot(True)
+        self._touch_timer.setInterval(TOUCH_DELAY_MS)
+        self._touch_timer.timeout.connect(lambda: self.touch(mark=False))
 
     # --- свойства -----------------------------------------------------------------------------
     @property
@@ -110,6 +117,7 @@ class BoardDocument(QObject):
 
     def set_board(self, board: kb.Board, path: Path | None = None) -> None:
         """Заменить плату (стеки отмены и выделение сбрасываются)."""
+        self._touch_timer.stop()
         self.board = board
         self.path = path
         self._undo.clear()
@@ -179,9 +187,19 @@ class BoardDocument(QObject):
         self.selection_changed.emit(None)
 
     # --- изменения ----------------------------------------------------------------------------
+    def touch_deferred(self) -> None:
+        """Модель меняется непрерывно (перетаскивание): пересчитать связи и DRC через
+        :data:`TOUCH_DELAY_MS` мс после последнего вызова, а не на каждое движение."""
+        self._touch_timer.start()
+
+    @property
+    def touch_pending(self) -> bool:
+        return self._touch_timer.isActive()
+
     def touch(self, mark: bool = True) -> None:
         """Модель изменена: пересчитать связи (и DRC, если он быстрый), пометить плату
         изменённой (``mark``) и известить виджеты."""
+        self._touch_timer.stop()
         self._recompute()
         if mark:
             self._set_modified(True)
