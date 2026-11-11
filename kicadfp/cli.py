@@ -23,6 +23,7 @@
                                ``--compat``, ``--kicad``)
 ``render PATH``                изображение SVG/PNG (``-o``, ``--layers``, ``--scale`` …)
 ``gui [PATH]``                 графический интерфейс (нужен PySide6)
+``board [FILE]``               редактор плат .brd / .kicad_pcb (нужен PySide6)
 =============================  =============================================================
 
 PATH — файл ``.kicad_mod`` (KiCad 5–10), каталог ``.pretty`` (команда применяется ко всем
@@ -495,6 +496,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = command("gui", _cmd_gui, "запустить графический интерфейс (нужен PySide6)")
     sp.add_argument("path", metavar="PATH", nargs="?",
                     help="файл .kicad_mod или каталог .pretty, который открыть")
+
+    sp = command("board", _cmd_board, "запустить редактор плат .brd / .kicad_pcb (нужен PySide6)")
+    sp.add_argument("path", metavar="FILE", nargs="?", help="файл платы, который открыть")
     return parser
 
 
@@ -2244,6 +2248,27 @@ def _load_gui_main() -> Callable[..., Any]:
         raise _CliError("графический интерфейс недоступен: в этой версии kicadfp нет "
                         "kicadfp.gui.main")
     return func
+
+
+def _cmd_board(ns: argparse.Namespace, extras: list[str]) -> int:
+    """``board [FILE]``: окно редактора плат (``kicadfp.gui.board_window.main``)."""
+    if ns.path is not None and not Path(ns.path).is_file():
+        raise _CliError(f"{ns.path}: файл не найден")
+    try:
+        spec = importlib.util.find_spec("PySide6")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is None:
+        raise _CliError(f"для графического интерфейса нужен PySide6: установите его командой "
+                        f"{_INSTALL_GUI}")
+    try:
+        module = importlib.import_module("kicadfp.gui.board_window")
+    except ImportError as e:
+        if (e.name or "").split(".")[0] in ("PySide6", "shiboken6"):
+            raise _CliError(f"для графического интерфейса нужен PySide6: установите его "
+                            f"командой {_INSTALL_GUI}") from None
+        raise _CliError(f"редактор плат недоступен: {e}") from None
+    return int(module.main([ns.path] if ns.path is not None else []) or 0)
 
 
 def _cmd_gui(ns: argparse.Namespace, extras: list[str]) -> int:

@@ -21,11 +21,12 @@ from kicadfp import generators  # noqa: E402
 from kicadfp import layers as L  # noqa: E402
 from kicadfp.gui.canvas import (COPPER_ALPHA, ELEMENT_ROLE, GRID_STEPS,  # noqa: E402
                                 HOLES_LAYER, LAYER_ROLE, PAD_NUMBERS_LAYER, ZOOM_MAX,
-                                PreviewCanvas, _graphic_path, _pad_path)
+                                PreviewCanvas, _graphic_path, _pad_path, moved_vertex,
+                                vertex_handles)
 from kicadfp.gui.commands import (ReplaceNodeCommand, SetAttrCommand,  # noqa: E402
                                   SetAttrsCommand)
 from kicadfp.gui.document import FootprintDocument  # noqa: E402
-from kicadfp.model import Arc, Graphic, Line, Pad, Rect, Text  # noqa: E402
+from kicadfp.model import Arc, Circle, Graphic, Line, Pad, Rect, Text  # noqa: E402
 
 from .conftest import FIXTURES, fixture_files  # noqa: E402
 
@@ -606,3 +607,95 @@ def test_empty_and_closed_document(qtbot):
     c.fit()
     doc.close()
     assert c.elements() == []
+
+
+# ---------------------------------------------------------------------------------------------
+# Растягивание за вершины и инструмент «линия»
+# ---------------------------------------------------------------------------------------------
+
+def test_vertex_handles_and_moved_vertex():
+    line = Line.new((0, 0), (2, 0), "F.SilkS", 0.12)
+    assert vertex_handles(line) == [(0, 0), (2, 0)]
+    moved = moved_vertex(line, 1, (3, 1))
+    assert moved.end == (3, 1) and line.end == (2, 0)          # исходная не меняется
+    rect = Rect.new((0, 0), (2, 1), "F.SilkS", 0.12)
+    assert vertex_handles(rect) == [(0, 0), (2, 0), (2, 1), (0, 1)]
+    r2 = moved_vertex(rect, 1, (4, -1))                        # противоположный угол — (0, 1)
+    assert sorted(vertex_handles(r2)) == sorted([(4, -1), (0, -1), (0, 1), (4, 1)])
+    circle = Circle.new((0, 0), 1.0, "F.SilkS", 0.12)
+    c2 = moved_vertex(circle, 0, (5, 5))                       # центр сдвигает целиком
+    assert c2.center == (5, 5) and c2.radius == pytest.approx(1.0)
+    assert moved_vertex(circle, 1, (0, 3)).radius == pytest.approx(3.0)
+    with pytest.raises(IndexError):
+        moved_vertex(line, 2, (0, 0))
+
+
+def test_stretch_line_end_is_one_command(canvas, doc):
+    canvas.grid = 0.5
+    line = silk_line(doc.fp)
+    (x1, y1), (x2, y2) = line.start, line.end
+    before = doc.fp.dumps()
+    click(canvas, (x1 + x2) / 2, (y1 + y2) / 2)
+    assert doc.selected == line
+    assert canvas.handle_at(QPointF(x2, y2)) == 1
+    drag(canvas, (x2, y2), (x2 + 3.2, y2 + 2.1))
+    assert line.start == (pytest.approx(x1), pytest.approx(y1))   # начало на месте
+    assert line.end == (pytest.approx(round((x2 + 3.2) * 2) / 2),
+                        pytest.approx(round((y2 + 2.1) * 2) / 2))
+    assert doc.undo_stack.count() == 1
+    assert isinstance(doc.undo_stack.command(0), ReplaceNodeCommand)
+    assert doc.selected == line
+    doc.undo()
+    assert doc.fp.dumps() == before
+
+
+def test_stretch_snaps_to_vertex_and_escape_cancels(canvas, doc):
+    canvas.grid = 1.0
+    lines = [g for g in doc.fp.graphics if isinstance(g, Line) and g.layer == "F.SilkS"]
+    line, other = lines[0], lines[1]
+    target = other.end if other.end != line.end else other.start
+    click(canvas, *line.start)
+    click(canvas, *(( line.start[0] + line.end[0]) / 2, (line.start[1] + line.end[1]) / 2))
+    assert doc.selected == line
+    tol = 3.0 / canvas.zoom                                     # рядом с вершиной — магнит
+    drag(canvas, line.end, (target[0] + tol, target[1] - tol))
+    assert line.end == (pytest.approx(target[0]), pytest.approx(target[1]))
+    doc.undo()
+    # Esc посреди растягивания — ничего не меняется
+    before = doc.fp.dumps()
+    w = canvas.viewport()
+    QTest.mousePress(w, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     vp(canvas, *line.end))
+    QTest.mouseMove(w, vp(canvas, line.end[0] + 2, line.end[1] + 2))
+    QTest.keyClick(canvas, Qt.Key.Key_Escape)
+    QTest.mouseRelease(w, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       vp(canvas, line.end[0] + 2, line.end[1] + 2))
+    assert doc.fp.dumps() == before and doc.undo_stack.count() == 1
+
+
+def test_line_tool_emits_segments(canvas, doc):
+    canvas.grid = 1.0
+    drawn = []
+    tools = []
+    canvas.line_drawn.connect(lambda a, b: drawn.append((a, b)))
+    canvas.tool_changed.connect(tools.append)
+    canvas.set_tool("line")
+    assert canvas.tool == "line" and tools == ["line"]
+    before = doc.fp.dumps()
+    for x, y in ((20.2, 20.1), (24.8, 20.3), (24.9, 26.2)):
+        click(canvas, x, y)
+    assert drawn == [((20.0, 20.0), (25.0, 20.0)), ((25.0, 20.0), (25.0, 26.0))]
+    # Shift — строго горизонтально
+    QTest.mouseClick(canvas.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.ShiftModifier, vp(canvas, 21.3, 27.4))
+    assert drawn[-1] == ((25.0, 26.0), (21.0, 26.0))
+    # правая кнопка — конец ломаной, повторно — выход из инструмента
+    QTest.mouseClick(canvas.viewport(), Qt.MouseButton.RightButton,
+                     Qt.KeyboardModifier.NoModifier, vp(canvas, 0, 0))
+    assert canvas.line_start is None and canvas.tool == "line"
+    QTest.mouseClick(canvas.viewport(), Qt.MouseButton.RightButton,
+                     Qt.KeyboardModifier.NoModifier, vp(canvas, 0, 0))
+    assert canvas.tool is None and tools == ["line", None]
+    assert doc.fp.dumps() == before                             # канва сама ничего не меняет
+    with pytest.raises(ValueError):
+        canvas.set_tool("brush")

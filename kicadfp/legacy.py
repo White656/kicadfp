@@ -114,26 +114,73 @@ writer'а KiCad (поля, ``cmp_drawings``, ``cmp_pads``).
    прежних более длинных строк. Угол, коэффициент пасты и числа 3D-модели ``inf``/``nan``
    — :class:`LegacyFormatError` (KiCad пишет ``nan``/``inf`` в файл, который потом сам не
    читает); длина ``inf``/``nan`` — как ``KiROUND`` (предел int / 0).
+
+Запись в старый формат (KiCad 2011, bzr2986)
+--------------------------------------------
+
+:func:`dumps_module` — блок ``$MODULE … $EndMODULE`` корпуса, :func:`save_to_library` —
+запись корпуса в библиотеку ``.mod`` (новая библиотека, замена, добавление, переименование;
+прочие модули и заголовок сохраняются байт в байт). Формат строк — как ``MODULE::Save``/
+``D_PAD::Save``/``TEXTE_MODULE::Save``/``EDGE_MODULE::Save`` Pcbnew 2011 (эталон —
+генератор ``kicadgen/mod.py``): единицы 0.1 mil (1 ед. = 2540 нм, ``KiROUND`` от целых нм),
+углы — 0.1°, элементы — относительно якоря модуля (``Po`` модуля ``0 0 0 15|0 …``;
+позиция/ориентация корпуса ``(at …)`` не учитываются — в библиотеке их нет).
+
+Что записывается и что теряется или приближается (замечания ``legacy-write-*`` в ``issues``):
+
+* Площадки: ``C``/``R``/``O``/``T`` (трапеция с ``rect_delta``); ``roundrect`` → ``R``
+  (скругление теряется), ``custom`` → форма якоря (примитивы теряются). Тип ``thru_hole`` →
+  ``STD``, ``smd`` → ``SMD``, ``connect`` → ``CONN``, ``np_thru_hole`` → ``HOLE`` (номер
+  такой площадки KiCad 9 при чтении стирает). Маска слоёв — по номерам 2011; у сквозной
+  площадки с ``F.Cu`` и ``B.Cu`` медь пишется целиком (``0000FFFF``, как в 2011). Номер
+  длиннее 4 байт KiCad 2011 обрезает (замечание). ``.SolderMask``/``.SolderPaste``/
+  ``.SolderPasteRatio``/``.LocalClearance`` пишутся (как в 2011 — только ненулевые);
+  ``die_length``, подключение к зонам и термобарьеры в 2011 не поддерживаются — теряются.
+* Графика: линия → ``DS``; прямоугольник → 4 ``DS`` (залитый — ``DP`` из 4 точек);
+  окружность → ``DC`` (заливка теряется); дуга → ``DA`` (центр, начало, угол; концы могут
+  поменяться местами — та же дуга); многоугольник: залитый → ``DP`` (KiCad 2011 рисует
+  ``DP`` залитым), не залитый → замкнутая цепочка ``DS`` (иначе 2011 залил бы контур);
+  кривая Безье → ломаная из ``DS`` (4…64 отрезка, примерно по отрезку на 0.25 мм длины
+  контрольного многоугольника). Тип линии (``dash`` …) теряется.
+* Тексты: Reference → ``T0``, Value → ``T1``, ``fp_text user`` и пользовательские поля →
+  ``T2`` (скрытое — с ``I``); служебные поля Footprint/Datasheet/Description не пишутся.
+  ``${REFERENCE}``/``${VALUE}`` → ``%R``/``%V``, надчёркивание ``~{X}`` → ``~X~``, одиночная
+  ``~`` → ``~~``; перевод строки → пробел. Выравнивание ``L``/``R``/``T``/``B`` пишется после
+  текста (KiCad 2011 его не читает, KiCad 9 — читает). Толщина ``None`` → ширина/8.
+* Слои: номер 2011 — обратное :func:`kicadfp.layers.legacy_layer_to_name`; слои, которых в
+  2011 нет, заменяются (замечание ``legacy-write-layer``): ``*.Fab`` → ``Dwgs.User`` (у
+  текстов — шелкография той же стороны), ``*.CrtYd`` → ``Eco1.User``, прочие → ``Cmts.User``;
+  медь ``In15.Cu`` и глубже из маски площадки выбрасывается.
+* ``$SHAPE3D``: путь, масштаб, смещение (в дюймах, как в 2011), поворот.
+* Зоны, группы, приватные слои, ``net_tie_pad_groups`` теряются.
+
+Круговая проверка: :func:`read_library` после :func:`save_to_library` даёт тот же корпус
+(имя, площадки, графика, тексты Reference/Value, ``descr``/``tags``) с точностью до
+округления к 0.1 mil (±2540 нм) и 0.1° — кроме оговорённых выше приближений.
 """
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from typing import Iterable
 
+from . import geometry as _geo
 from . import layers as _L
 from .format_rules import DEFAULT_VERSION, kicad_format_version
-from .model import Arc, Circle, Drill, Footprint, Line, Model, Pad, Poly, Text
-from .model import _V_THERMAL_ANGLE, _sort_root_like_kicad
+from .model import Arc, Circle, Curve, Drill, Footprint, Line, Model, Pad, Poly, Rect, Text
+from .model import _KICAD_FIELD_NAMES, _V_THERMAL_ANGLE, _sort_root_like_kicad
+from .model import _three_to_legacy
 from .sexpr import Node, Sym, format_number
 
 __all__ = [
     "LegacyFormatError", "LegacyIssue", "read_library", "loads_library", "convert",
-    "is_legacy", "COMPAT_MODES", "LEGACY_HEADER",
+    "is_legacy", "dumps_module", "save_to_library", "COMPAT_MODES", "LEGACY_HEADER",
 ]
 
 #: Заголовок первой строки файла библиотеки (сравнивается без учёта регистра).
@@ -1509,6 +1556,585 @@ def convert(mod_path: str | PathLike[str], out_dir: str | PathLike[str], *,
         save(fp, target)
         paths.append(target)
     return paths
+
+
+# ---------------------------------------------------------------------------
+# Запись в старый формат (KiCad 2011, bzr2986)
+# ---------------------------------------------------------------------------
+
+_ALL_CU_MASK = 0x0000FFFF
+_OUTER_CU_MASK = (1 << _LAYER_BACK) | (1 << _LAYER_FRONT)
+_RU_WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+#: Имя слоя -> номер слоя KiCad 2011 (обратное :func:`kicadfp.layers.legacy_layer_to_name`
+#: для номеров 0…28; ``In1.Cu`` … ``In14.Cu`` -> 14 … 1).
+_LAYER_NUMBERS: dict[str, int] = {
+    _L.legacy_layer_to_name(n): n for n in range(_LAST_NON_COPPER + 1)}
+
+#: Замена слоёв, которых в KiCad 2011 нет (для графики; прочие -> ``Cmts.User``).
+_LAYER_FALLBACK: dict[str, str] = {
+    "F.Fab": "Dwgs.User", "B.Fab": "Dwgs.User",
+    "F.CrtYd": "Eco1.User", "B.CrtYd": "Eco1.User",
+}
+_FALLBACK_OTHER = "Cmts.User"
+
+_PAD_LETTERS = {"circle": "C", "rect": "R", "oval": "O", "trapezoid": "T"}
+_PAD_ATTRIBS = {"thru_hole": "STD", "smd": "SMD", "connect": "CONN", "np_thru_hole": "HOLE"}
+
+_CURVE_STEP_MM = 0.25         # примерно один отрезок ломаной на 0.25 мм контрольного многоугольника
+_CURVE_MIN_SEGMENTS = 4
+_CURVE_MAX_SEGMENTS = 64
+
+
+def _units(mm: float) -> int:
+    """Длина в мм -> целые 0.1 mil: ``KiROUND`` до нанометров (как парсер KiCad), затем
+    ``KiROUND(нм / 2540)`` — величины, прочитанные из ``.mod``, возвращаются точно."""
+    return _kiround(_kiround(float(mm) * _NM_PER_MM) / _NM_PER_DECIMIL)
+
+
+def _upt(p: tuple[float, float]) -> tuple[int, int]:
+    return (_units(p[0]), _units(p[1]))
+
+
+def _decideg(deg: float) -> int:
+    """Угол в градусах -> десятые доли градуса (``KiROUND``)."""
+    return _kiround(float(deg) * 10.0)
+
+
+def _decideg360(deg: float) -> int:
+    """Угол в десятых долях градуса, приведённый к [0, 3600) (как пишет KiCad 2011)."""
+    return _decideg(deg) % 3600
+
+
+def _escaped(text: str) -> str:
+    """``EscapedUTF8``: текст в кавычках, ``"`` -> ``\\"``, ``\\`` -> ``\\\\``."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _one_line(text: str) -> str:
+    """Перевод строки (в старом формате — конец записи) -> пробел."""
+    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _to_old_overbar(s: str) -> str:
+    """Обратное :func:`_convert_overbar`: ``~{X}`` -> ``~X~``, одиночная ``~`` -> ``~~``."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s.startswith("~{", i):
+            j = s.find("}", i + 2)
+            if j >= 0:
+                out.append("~" + s[i + 2:j].replace("~", "~~") + "~")
+                i = j + 1
+                continue
+        if s[i] == "~":
+            out.append("~~")
+        else:
+            out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _to_legacy_text(s: str) -> str:
+    """Текст KiCad 9 -> текст старого формата (переменные ``%R``/``%V``, надчёркивание)."""
+    s = _one_line(s).replace("${REFERENCE}", "%R").replace("${VALUE}", "%V")
+    return _to_old_overbar(s)
+
+
+def _kicad_date(when: _dt.datetime | None = None) -> str:
+    """Дата заголовка библиотеки в стиле файлов пользователя (как ``kicadgen``):
+    ``Ср 02.09.26 19:52:23`` (KiCad это поле никогда не разбирает)."""
+    when = when or _dt.datetime.now()
+    return f"{_RU_WEEKDAYS[when.weekday()]} {when.strftime('%d.%m.%y %H:%M:%S')}"
+
+
+def _check_module_name(name: object) -> str:
+    """Имя модуля старого формата: непустое, без пробельных символов и NUL (KiCad 2011 и
+    KiCad 9 читают имя как остаток строки ``$MODULE`` без пробелов по краям)."""
+    if not isinstance(name, str):
+        raise TypeError("имя модуля — строка")
+    if not name:
+        raise ValueError("пустое имя модуля")
+    if "\0" in name or any(ch.isspace() for ch in name):
+        raise ValueError(f"имя модуля {name!r}: в старом формате KiCad 2011 имя не может "
+                         f"содержать пробелы и переводы строк")
+    return name
+
+
+class _ModuleWriter:
+    """Построение строк блока ``$MODULE`` (``MODULE::Save`` KiCad 2011)."""
+
+    def __init__(self, fp: Footprint, name: str, issues: list[LegacyIssue] | None,
+                 edit_time: int) -> None:
+        self.fp = fp
+        self.name = name
+        self.issues = issues
+        self.edit_time = edit_time
+        self.lines: list[str] = []
+
+    def warn(self, code: str, message: str, element: object | None = None) -> None:
+        if self.issues is not None:
+            self.issues.append(LegacyIssue(code, message, 0, self.name, element=element))
+
+    # --- слои --------------------------------------------------------------------------------
+    def layer_num(self, name: str | None, what: str, element: object) -> int:
+        """Номер слоя графики (слой, которого в 2011 нет, — замена и замечание)."""
+        if name is None:
+            return _SILK_FRONT
+        n = _LAYER_NUMBERS.get(name)
+        if n is not None:
+            return n
+        repl = _LAYER_FALLBACK.get(name, _FALLBACK_OTHER)
+        self.warn("legacy-write-layer",
+                  f"{what}: слоя «{name}» в KiCad 2011 нет — записан на «{repl}»", element)
+        return _LAYER_NUMBERS[repl]
+
+    def text_layer_num(self, name: str | None, element: object) -> int:
+        """Номер слоя текста: медь и ``*.Fab`` -> шелкография той же стороны (KiCad 2011
+        сам переносит тексты с меди на шелкографию)."""
+        n = _LAYER_NUMBERS.get(name) if name is not None else _SILK_FRONT
+        if n == _LAYER_BACK:
+            return _SILK_BACK
+        if n == _LAYER_FRONT:
+            return _SILK_FRONT
+        if n is not None and n < _LAYER_FRONT:
+            self.warn("legacy-write-layer",
+                      f"текст на внутренней меди «{name}» — записан на F.SilkS", element)
+            return _SILK_FRONT
+        if n is not None:
+            return n
+        if name in ("F.Fab", "B.Fab"):
+            silk = _SILK_BACK if name == "B.Fab" else _SILK_FRONT
+            self.warn("legacy-write-layer",
+                      f"текст: слоя «{name}» в KiCad 2011 нет — записан на "
+                      f"«{_L.legacy_layer_to_name(silk)}»", element)
+            return silk
+        return self.layer_num(name, "текст", element)
+
+    def pad_mask(self, pad: Pad) -> int:
+        """Маска слоёв площадки (биты ``1 << номер``); сквозная площадка с обеими
+        наружными медями — вся медь (``0000FFFF``), как в KiCad 2011."""
+        mask = 0
+        lost_cu: list[str] = []
+        lost: list[str] = []
+        for name in _L.expand(pad.layers):
+            n = _LAYER_NUMBERS.get(name)
+            if n is None:
+                (lost_cu if _L.is_copper(name) else lost).append(name)
+                continue
+            mask |= 1 << n
+        if pad.type in ("thru_hole", "np_thru_hole") and mask & _OUTER_CU_MASK == _OUTER_CU_MASK:
+            mask |= _ALL_CU_MASK
+        elif lost_cu:
+            lost = lost_cu + lost
+        if lost:
+            self.warn("legacy-write-layer",
+                      f"площадка «{pad.number}»: слоёв {', '.join(lost)} в KiCad 2011 нет — "
+                      f"не записаны", pad)
+        return mask
+
+    # --- элементы -----------------------------------------------------------------------------
+    def text(self, t: Text | None, tnum: int, default: str) -> None:
+        """Строка ``T<n> x y высота ширина угол толщина M|N V|I слой I|N "текст" [H [V]]``."""
+        if t is None:
+            size = _units(1.524)
+            self.lines.append(f"T{tnum} 0 0 {size} {size} 0 {_kiround(size / 8.0)} N V "
+                              f"{_SILK_FRONT} N {_escaped(default)}")
+            return
+        x, y = _upt(t.position)
+        w, h = _units(t.font_size_x), _units(t.font_size_y)
+        thick = _units(t.thickness) if t.thickness is not None else _kiround(w / 8.0)
+        layer = self.text_layer_num(t.layer, t)
+        just = t.justify
+        hj = "L" if "left" in just else "R" if "right" in just else None
+        vj = "T" if "top" in just else "B" if "bottom" in just else None
+        tail = ""
+        if hj or vj:
+            tail = f" {hj or 'C'}" + (f" {vj}" if vj else "")
+        if "\n" in t.text or "\r" in t.text:
+            self.warn("legacy-write-text",
+                      f"текст «{t.text}»: в старом формате текст однострочный — переводы "
+                      f"строк заменены пробелами", t)
+        self.lines.append(
+            f"T{tnum} {x} {y} {h} {w} {_decideg360(t.angle)} {thick} "
+            f"{'M' if t.mirror else 'N'} {'V' if t.visible else 'I'} {layer} "
+            f"{'I' if t.italic else 'N'} {_escaped(_to_legacy_text(t.text))}{tail}")
+
+    def segments(self, pts: list[tuple[int, int]], width: int, layer: int) -> None:
+        for a, b in zip(pts, pts[1:]):
+            self.lines.append(f"DS {a[0]} {a[1]} {b[0]} {b[1]} {width} {layer}")
+
+    def polygon(self, pts: list[tuple[int, int]], width: int, layer: int) -> None:
+        self.lines.append(f"DP 0 0 0 0 {len(pts)} {width} {layer}")
+        self.lines.extend(f"Dl {p[0]} {p[1]}" for p in pts)
+
+    def graphic(self, g: object) -> None:
+        """``DS``/``DC``/``DA``/``DP`` (``EDGE_MODULE::Save``)."""
+        kind = getattr(g, "kind", type(g).__name__)
+        layer = self.layer_num(g.layer, f"графика {kind}", g)  # type: ignore[attr-defined]
+        width = _units(g.width or 0.0)  # type: ignore[attr-defined]
+        st = g.stroke_type  # type: ignore[attr-defined]
+        if st not in (None, "solid", "default"):
+            self.warn("legacy-write-stroke",
+                      f"тип линии «{st}» в KiCad 2011 нет — записана сплошная", g)
+        if isinstance(g, Line):
+            self.segments([_upt(g.start), _upt(g.end)], width, layer)
+        elif isinstance(g, Rect):
+            (x0, y0), (x1, y1) = _upt(g.start), _upt(g.end)
+            corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            if g.fill:
+                self.polygon(corners, width, layer)
+            else:
+                self.segments(corners + corners[:1], width, layer)
+        elif isinstance(g, Circle):
+            (cx, cy), (px, py) = _upt(g.center), _upt(g.end)
+            if g.fill:
+                self.warn("legacy-write-fill",
+                          "залитой окружности в KiCad 2011 нет — записана без заливки", g)
+            self.lines.append(f"DC {cx} {cy} {px} {py} {width} {layer}")
+        elif isinstance(g, Arc):
+            c, s, a = _three_to_legacy(g.start, g.mid, g.end)
+            (cx, cy), (sx, sy) = _upt(c), _upt(s)
+            self.lines.append(f"DA {cx} {cy} {sx} {sy} {_decideg(a)} {width} {layer}")
+        elif isinstance(g, Poly):
+            pts = [_upt(p) for p in g.points]
+            if g.fill and len(pts) >= 3:
+                self.polygon(pts, width, layer)
+            else:
+                if len(pts) >= 3:
+                    pts.append(pts[0])
+                self.segments(pts, width, layer)
+        elif isinstance(g, Curve):
+            ctrl = list(g.points)
+            span = _geo.polyline_length(ctrl) if len(ctrl) == 4 else 0.0
+            n = min(_CURVE_MAX_SEGMENTS,
+                    max(_CURVE_MIN_SEGMENTS, math.ceil(span / _CURVE_STEP_MM)))
+            pts = [_upt(p) for p in (_geo.bezier_points(*ctrl, n) if len(ctrl) == 4 else ctrl)]
+            pts = [p for i, p in enumerate(pts) if i == 0 or p != pts[i - 1]]
+            self.warn("legacy-write-curve",
+                      f"кривой Безье в KiCad 2011 нет — записана ломаной из {len(pts) - 1} "
+                      f"отрезков", g)
+            self.segments(pts, width, layer)
+
+    def pad(self, p: Pad) -> None:
+        """Блок ``$PAD … $EndPAD`` (``D_PAD::Save``)."""
+        shape = p.shape
+        letter = _PAD_LETTERS.get(shape)
+        if letter is None:
+            if shape == "custom":
+                letter = "R" if p.anchor == "rect" else "C"
+                self.warn("legacy-write-pad-shape",
+                          f"площадка «{p.number}»: произвольной формы (custom) в KiCad 2011 нет — "
+                          f"записана форма якоря, примитивы потеряны", p)
+            else:
+                letter = "R"
+                self.warn("legacy-write-pad-shape",
+                          f"площадка «{p.number}»: формы «{shape}» в KiCad 2011 нет — записан "
+                          f"прямоугольник (скругление/фаски потеряны)", p)
+        ptype = p.type
+        if ptype != "np_thru_hole" and len(p.number.encode("utf-8")) > 4:
+            self.warn("legacy-write-pad-name",
+                      f"номер площадки «{p.number}» длиннее 4 байт — KiCad 2011 прочитает "
+                      f"только первые 4", p)
+        dx = dy = 0
+        if letter == "T" and p.rect_delta is not None:
+            dx, dy = _upt(p.rect_delta)
+        sx, sy = _units(p.size_x), _units(p.size_y)
+        self.lines.append("$PAD")
+        self.lines.append(f"Sh {_escaped(p.number)} {letter} {sx} {sy} {dx} {dy} "
+                          f"{_decideg360(p.angle)}")
+        d = p.drill
+        ox, oy = _upt(d.offset) if d is not None else (0, 0)
+        if d is None or ptype in ("smd", "connect"):
+            dr = f"Dr 0 {ox} {oy}"
+        else:
+            wx, wy = d.size
+            dr = f"Dr {_units(wx)} {ox} {oy}"
+            if d.oval:
+                dr += f" O {_units(wx)} {_units(wy)}"
+        self.lines.append(dr)
+        self.lines.append(f"At {_PAD_ATTRIBS.get(ptype, 'STD')} N {self.pad_mask(p):08X}")
+        self.lines.append('Ne 0 ""')
+        x, y = _upt(p.position)
+        self.lines.append(f"Po {x} {y}")
+        self.overrides(p, p.solder_mask_margin, p.solder_paste_margin, p.solder_paste_ratio,
+                       p.clearance)
+        lost = [nm for nm, v in (("die_length", p.die_length), ("zone_connect", p.zone_connect),
+                                 ("thermal_bridge_width", p.thermal_bridge_width),
+                                 ("thermal_gap", p.thermal_gap)) if v is not None]
+        if lost:
+            self.warn("legacy-write-lost",
+                      f"площадка «{p.number}»: {', '.join(lost)} в KiCad 2011 нет — не записано",
+                      p)
+        self.lines.append("$EndPAD")
+
+    def overrides(self, element: object, mask: float | None, paste: float | None,
+                  ratio: float | None, clearance: float | None) -> None:
+        """``.SolderMask``/``.SolderPaste``/``.SolderPasteRatio``/``.LocalClearance`` —
+        как KiCad 2011, только ненулевые."""
+        if mask is not None and _units(mask):
+            self.lines.append(f".SolderMask {_units(mask)}")
+        if paste is not None and _units(paste):
+            self.lines.append(f".SolderPaste {_units(paste)}")
+        if ratio is not None and ratio:
+            self.lines.append(f".SolderPasteRatio {ratio:g}")
+        if clearance is not None and _units(clearance):
+            self.lines.append(f".LocalClearance {_units(clearance)}")
+
+    def model(self, m: Model) -> None:
+        """Блок ``$SHAPE3D`` (``MODULE::Write_3D_Descr``; смещение — в дюймах)."""
+        if not m.path:
+            return
+        of = tuple(v / _OF_INCH_TO_MM for v in m.offset)
+        self.lines.extend([
+            "$SHAPE3D",
+            f"Na {_escaped(_one_line(m.path))}",
+            "Sc {:f} {:f} {:f}".format(*m.scale),
+            "Of {:f} {:f} {:f}".format(*of),
+            "Ro {:f} {:f} {:f}".format(*m.rotate),
+            "$EndSHAPE3D",
+        ])
+
+    # --- модуль -------------------------------------------------------------------------------
+    def build(self) -> list[str]:
+        fp = self.fp
+        layer = _LAYER_BACK if fp.layer == "B.Cu" else _LAYER_FRONT
+        status = ("F" if fp.locked else "~") + "~"
+        self.lines = [
+            f"$MODULE {self.name}",
+            f"Po 0 0 0 {layer} {self.edit_time & 0xFFFFFFFF:08X} 00000000 {status}",
+            f"Li {self.name}",
+        ]
+        descr, tags = _one_line(fp.descr).strip(), _one_line(fp.tags).strip()
+        if descr:
+            self.lines.append(f"Cd {descr}")
+        if tags:
+            self.lines.append(f"Kw {tags}")
+        self.lines += ["Sc 00000000", "AR ", "Op 0 0 0"]
+        self.overrides(fp, fp.solder_mask_margin, fp.solder_paste_margin,
+                       fp.solder_paste_ratio, fp.clearance)
+        attrs = set(fp.attrs)
+        flags = []
+        if "smd" in attrs:
+            flags.append("SMD")
+        if "virtual" in attrs or ({"exclude_from_pos_files", "exclude_from_bom"} <= attrs
+                                  and "through_hole" not in attrs and "smd" not in attrs):
+            flags.append("VIRTUAL")
+        if flags:
+            self.lines.append("At " + "".join(f + " " for f in flags))
+        ref, val = fp.reference, fp.value
+        self.text(ref, 0, "REF**")
+        self.text(val, 1, self.name)
+        skip = {id(t.node) for t in (ref, val) if t is not None}
+        for t in fp.texts:
+            if id(t.node) in skip or t.kind in ("reference", "value"):
+                continue
+            if t.is_property and t.name in _KICAD_FIELD_NAMES:
+                if t.text:
+                    self.warn("legacy-write-lost",
+                              f"поле «{t.name}» в KiCad 2011 нет — не записано", t)
+                continue
+            self.text(t, 2, "")
+        for g in fp.graphics:
+            self.graphic(g)
+        for p in fp.pads:
+            self.pad(p)
+        for m in fp.models:
+            self.model(m)
+        if fp.zones or fp.groups:
+            self.warn("legacy-write-lost", "зоны и группы в библиотеке KiCad 2011 не "
+                                           "хранятся — не записаны")
+        self.lines.append(f"$EndMODULE  {self.name}")
+        return self.lines
+
+
+def dumps_module(fp: Footprint, *, name: str | None = None,
+                 issues: list[LegacyIssue] | None = None,
+                 edit_time: int | None = None) -> str:
+    """Блок ``$MODULE <имя>`` … ``$EndMODULE  <имя>`` корпуса в формате KiCad 2011.
+
+    Строки разделены ``"\\n"``, текст **заканчивается** ``"\\n"`` (после строки
+    ``$EndMODULE``); CRLF подставляет :func:`save_to_library`. ``name`` — имя модуля (по
+    умолчанию ``fp.name``; без пробелов, иначе ``ValueError``). ``edit_time`` — время правки
+    в строке ``Po`` (секунды Unix; по умолчанию — текущее). В ``issues`` (если передан
+    список) добавляются :class:`LegacyIssue` о том, что в старый формат не переносится или
+    приближается (коды ``legacy-write-*``, см. описание модуля).
+    """
+    if not isinstance(fp, Footprint):
+        raise TypeError("dumps_module: ожидается Footprint")
+    nm = _check_module_name(fp.name if name is None else name)
+    t = int(time.time()) if edit_time is None else int(edit_time)
+    return "\n".join(_ModuleWriter(fp, nm, issues, t).build()) + "\n"
+
+
+@dataclass
+class _Segment:
+    """Часть файла библиотеки: ``raw`` (строки как есть), ``index`` (``$INDEX`` …
+    ``$EndINDEX``), ``module`` (``$MODULE`` … ``$EndMODULE``), ``end`` (``$EndLIBRARY`` и всё
+    после)."""
+
+    kind: str
+    lines: list[bytes]
+    name: str = ""
+
+
+def _split_lines(data: bytes) -> list[bytes]:
+    """Строки файла с окончаниями (разделитель — ``\\n``, как у reader'а)."""
+    parts = data.split(b"\n")
+    out = [p + b"\n" for p in parts[:-1]]
+    if parts[-1]:
+        out.append(parts[-1])
+    return out
+
+
+def _split_library(data: bytes, path: str) -> list[_Segment]:
+    lines = _split_lines(data)
+    segs: list[_Segment] = []
+    i, n = 0, len(lines)
+    has_index = False
+    while i < n:
+        ln = lines[i]
+        if not has_index and _testline(ln, b"$INDEX"):
+            j = i + 1
+            while j < n and not _testline(lines[j], b"$EndINDEX"):
+                j += 1
+            if j >= n:
+                raise LegacyFormatError("нет строки $EndINDEX", i + 1, path=path)
+            segs.append(_Segment("index", lines[i:j + 1]))
+            has_index = True
+            i = j + 1
+        elif _testline(ln, b"$MODULE"):
+            j = i + 1
+            while j < n and not _testline(lines[j], b"$EndMODULE"):
+                j += 1
+            if j >= n:
+                raise LegacyFormatError("нет строки $EndMODULE", i + 1, path=path)
+            name = _strpurge(ln[7:]).decode("utf-8", "surrogateescape")
+            segs.append(_Segment("module", lines[i:j + 1], name))
+            i = j + 1
+        elif _testline(ln, b"$EndLIBRARY"):
+            segs.append(_Segment("end", lines[i:]))
+            break
+        else:
+            segs.append(_Segment("raw", [ln]))
+            i += 1
+    return segs
+
+
+def _escape_name(name: str) -> str:
+    """Имя модуля так, как его возвращает :func:`read_library` (``\\/:"<>|*?`` -> ``%xx``)."""
+    return "".join(f"%{ord(ch):02x}" if ch in _ILLEGAL_NAME_CHARS else ch for ch in name)
+
+
+def _new_library(block: str, name: str) -> bytes:
+    head = [f"{LEGACY_HEADER}  {_kicad_date()}", "# encoding utf-8", "$INDEX", name,
+            "$EndINDEX"]
+    text = "\n".join(head) + "\n" + block + "$EndLIBRARY\n"
+    return text.replace("\n", "\r\n").encode("utf-8", "surrogateescape")
+
+
+def save_to_library(path: str | PathLike[str], fp: Footprint, *, replace: str | None = None,
+                    issues: list[LegacyIssue] | None = None) -> None:
+    """Записать корпус в библиотеку KiCad 2011 ``PCBNEW-LibModule-V1`` (``.mod``).
+
+    * Файла нет (или он пуст) — создаётся библиотека: заголовок ``PCBNEW-LibModule-V1
+      <дата>``, ``# encoding utf-8``, ``$INDEX`` с именем, модуль, ``$EndLIBRARY``; CRLF.
+    * Файл есть — модуль с именем ``replace`` (по умолчанию ``fp.name``; совпадает имя из
+      строки ``$MODULE`` или его вид после :func:`read_library` с ``%xx``) заменяется новым
+      блоком (при нескольких одноимённых — первый); нет такого — новый блок дописывается
+      перед ``$EndLIBRARY`` (нет ``$EndLIBRARY`` — в конец, и строка добавляется).
+      ``replace`` ≠ ``fp.name`` — переименование: старый блок заменяется, имя в
+      ``$INDEX`` обновляется. Если новое имя (без учёта регистра — KiCad 2011 ищет модули
+      так) уже занято другим модулем — ``ValueError``, файл не меняется.
+    * Прочие модули, заголовок и все строки вне модулей и ``$INDEX`` сохраняются байт в
+      байт; ``$INDEX`` пересобирается: имена модулей файла в прежнем порядке, новое — в
+      конце (имён без модулей в индексе не остаётся). Окончания строк нового блока и
+      индекса — как в файле (по первой строке: CRLF или LF). Кодировка — UTF-8 (байты, не
+      являющиеся UTF-8, сохраняются как есть).
+    * Файл сначала проверяется :func:`read_library` (ошибка формата —
+      :class:`LegacyFormatError`, файл не меняется); библиотека в миллиметрах (``Units mm``,
+      KiCad 2013+) — ``ValueError``. Запись атомарная (временный файл + ``os.replace``).
+
+    ``issues`` — как у :func:`dumps_module`.
+    """
+    from .io import _atomic_write  # локальный импорт: io импортирует legacy лениво
+
+    if not isinstance(fp, Footprint):
+        raise TypeError("save_to_library: ожидается Footprint")
+    p = Path(path)
+    new_name = _check_module_name(fp.name)
+    target = new_name if replace is None else str(replace)
+    try:
+        data = p.read_bytes()
+    except FileNotFoundError:
+        data = b""
+    block = dumps_module(fp, name=new_name, issues=issues)
+    if not data:
+        _atomic_write(p, _new_library(block, new_name))
+        return
+
+    reader = _Reader(data, "kicad9", None, str(p))
+    reader.load()                                   # файл должен читаться, как у KiCad
+    if reader.scale != _NM_PER_DECIMIL:
+        raise ValueError(f"{p}: библиотека в миллиметрах (Units mm, KiCad 2013+) — запись в "
+                         f"формате KiCad 2011 в неё не поддерживается")
+    nl = data.find(b"\n")
+    eol = b"\r\n" if nl > 0 and data[nl - 1:nl] == b"\r" else b"\n" if nl >= 0 else b"\r\n"
+
+    segs = _split_library(data, str(p))
+    modules = [s for s in segs if s.kind == "module"]
+    found = next((s for s in modules if s.name == target or _escape_name(s.name) == target),
+                 None)
+    if found is None or new_name != found.name:
+        key = new_name.casefold()
+        for s in modules:
+            if s is not found and s.name.casefold() == key:
+                raise ValueError(f"в библиотеке {p} уже есть модуль «{s.name}» — имя "
+                                 f"«{new_name}» занято")
+
+    new_lines = [ln.encode("utf-8", "surrogateescape") + eol for ln in block.split("\n")[:-1]]
+    new_seg = _Segment("module", new_lines, new_name)
+    if found is not None:
+        old_name = found.name
+        segs[segs.index(found)] = new_seg
+    else:
+        old_name = None
+        end = next((k for k, s in enumerate(segs) if s.kind == "end"), None)
+        if end is None:
+            segs += [new_seg, _Segment("end", [b"$EndLIBRARY" + eol])]
+        else:
+            segs.insert(end, new_seg)
+        # строка перед новым блоком (последняя строка файла без перевода строки)
+        k = segs.index(new_seg)
+        if k > 0 and segs[k - 1].lines and not segs[k - 1].lines[-1].endswith(b"\n"):
+            segs[k - 1].lines[-1] += eol
+
+    # $INDEX: прежний порядок (с переименованием), затем модули, которых в нём не было
+    names_after = [s.name for s in segs if s.kind == "module"]
+    idx = next((s for s in segs if s.kind == "index"), None)
+    old_entries: list[str] = []
+    if idx is not None:
+        for ln in idx.lines[1:-1]:
+            e = _strpurge(ln).decode("utf-8", "surrogateescape")
+            if e:
+                old_entries.append(e)
+    entries: list[str] = []
+    for e in old_entries:
+        if old_name is not None and e == old_name:
+            e = new_name
+        if e in names_after and e not in entries:
+            entries.append(e)
+    for nm in names_after:
+        if nm not in entries:
+            entries.append(nm)
+    body = [e.encode("utf-8", "surrogateescape") + eol for e in entries]
+    if idx is not None:
+        idx.lines = [idx.lines[0]] + body + [idx.lines[-1]]
+    else:
+        first = next((k for k, s in enumerate(segs) if s.kind != "raw"), len(segs))
+        segs.insert(first, _Segment("index", [b"$INDEX" + eol] + body + [b"$EndINDEX" + eol]))
+    _atomic_write(p, b"".join(ln for s in segs for ln in s.lines))
 
 
 def is_legacy(text_head: str | bytes) -> bool:

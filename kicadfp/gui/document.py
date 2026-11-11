@@ -159,6 +159,13 @@ class FootprintDocument(QObject):
         return self._path
 
     @property
+    def legacy_source(self) -> tuple[Path, str] | None:
+        """Старая библиотека ``.mod`` и имя модуля в ней, откуда открыт корпус (``None`` —
+        корпус не из ``.mod``): :meth:`save` записывает корпус обратно на место этого
+        модуля, остальные модули библиотеки не меняются."""
+        return getattr(self, "_legacy", None)
+
+    @property
     def library(self) -> Library | None:
         """Библиотека ``.pretty``, из которой открыт корпус (``None`` — одиночный файл)."""
         return self._library
@@ -279,7 +286,7 @@ class FootprintDocument(QObject):
             return None
 
     def _set_document(self, fp: Footprint | None, path: Path | None, library: Library | None, *,
-                      modified: bool) -> None:
+                      modified: bool, legacy: tuple[Path, str] | None = None) -> None:
         """Заменить содержимое документа (стек отмены очищается)."""
         old_path = self._path
         had_selection = self._selected is not None
@@ -289,6 +296,7 @@ class FootprintDocument(QObject):
             self._fp = fp
             self._path = path
             self._library = library
+            self._legacy = legacy
             self._force_modified = bool(modified) and fp is not None
             self._selected = None
         finally:
@@ -428,14 +436,15 @@ class FootprintDocument(QObject):
             # чтобы открыть содержимое после записи, а не прочитанное до вопроса
             fp = _io.load(p)
         if legacy:
-            self._set_document(fp, None, None, modified=True)
+            self._set_document(fp, None, None, modified=True, legacy=(p, fp.name))
         else:
             lib = library if library is not None else _library_for(p)
             self._set_document(fp, p, lib, modified=False)
         return True
 
     def open_footprint(self, fp: Footprint, path: str | PathLike[str] | None = None, *,
-                       library: Library | None = None, modified: bool | None = None) -> bool:
+                       library: Library | None = None, modified: bool | None = None,
+                       legacy_source: tuple[str | PathLike[str], str] | None = None) -> bool:
         """Открыть корпус из памяти (например, результат генератора).
 
         ``path`` — файл, в который будет записывать :meth:`save` (``None`` — только
@@ -449,7 +458,10 @@ class FootprintDocument(QObject):
         if not self._confirm_discard_changes():
             return False
         lib = library if library is not None else (None if p is None else _library_for(p))
-        self._set_document(fp, p, lib, modified=(p is None) if modified is None else modified)
+        legacy = None if legacy_source is None \
+            else (_abs_path(legacy_source[0]), str(legacy_source[1]))
+        self._set_document(fp, p, lib, modified=(p is None) if modified is None else modified,
+                           legacy=legacy)
         return True
 
     def new_footprint(self, name: str, **kwargs: Any) -> bool:
@@ -472,6 +484,16 @@ class FootprintDocument(QObject):
         return True
 
     # --- запись ---------------------------------------------------------------------------------
+    def _write_legacy(self, lib_path: Path, replace: str | None) -> None:
+        """Записать корпус в старую библиотеку ``lib_path`` на место модуля ``replace``."""
+        from .. import legacy as _legacy
+        fp = self._require_fp()
+        _legacy.save_to_library(lib_path, fp, replace=replace)
+        self._legacy = (lib_path, fp.name)
+        self._force_modified = False
+        self._undo_stack.setClean()
+        self._update_modified()
+
     def _write(self, path: Path, strict: bool) -> None:
         fp = self._require_fp()
         _io.save(fp, path, strict=strict)
@@ -497,6 +519,12 @@ class FootprintDocument(QObject):
         ``OSError``. После записи документ не изменён (стек отмены помечается чистым)."""
         self._check_idle("сохранить")
         self._require_fp()
+        if self._path is None and self.legacy_source is not None:
+            self.commit_pending_edits()
+            lib_path, name = self.legacy_source
+            self._write_legacy(lib_path, name)
+            self.saved.emit(lib_path)
+            return True
         if self._path is None:
             return False
         self.commit_pending_edits()
@@ -517,7 +545,13 @@ class FootprintDocument(QObject):
         if p.is_dir():
             raise IsADirectoryError(f"{p}: это каталог, укажите файл .kicad_mod")
         self.commit_pending_edits()
+        if p.suffix.lower() in (".mod", ".emp"):
+            # старая библиотека: корпус дописывается (или заменяет одноимённый модуль)
+            self._write_legacy(p, None)
+            self.saved.emit(p)
+            return True
         self._write(p, strict)
+        self._legacy = None
         old = self._path
         self._path = p
         lib = self._library

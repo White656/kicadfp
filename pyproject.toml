@@ -39,7 +39,7 @@ kicadfp-gui = "kicadfp.gui:main"
 Homepage = "https://github.com/kicadfp/kicadfp"
 
 [tool.setuptools]
-packages = ["kicadfp", "kicadfp.generators", "kicadfp.gui"]
+packages = ["kicadfp", "kicadfp.generators", "kicadfp.gui", "kicadfp.board"]
 
 [tool.setuptools.dynamic]
 version = { attr = "kicadfp._version.__version__" }

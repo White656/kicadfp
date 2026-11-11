@@ -1023,3 +1023,513 @@ def test_int32_wrap_helper():
     assert legacy._i32(2 ** 31) == -2 ** 31
     assert legacy._i32(-2 ** 31 - 1) == 2 ** 31 - 1
     assert legacy._i32(123) == 123
+
+
+# ---------------------------------------------------------------------------
+# Запись в старый формат (dumps_module / save_to_library)
+# ---------------------------------------------------------------------------
+
+TOL = 0.00254 + 1e-9   # 0.1 mil — шаг округления старого формата, мм
+
+
+def _close(a: float, b: float, tol: float = TOL) -> bool:
+    return abs(a - b) <= tol
+
+
+def _pt_close(a, b, tol: float = TOL) -> bool:
+    return _close(a[0], b[0], tol) and _close(a[1], b[1], tol)
+
+
+def _copper_norm(layers: list[str], ptype: str) -> frozenset[str]:
+    """Набор слоёв площадки; у сквозной с обеими наружными медями — вся медь."""
+    names = set(legacy._L.expand(layers))
+    if ptype in ("thru_hole", "np_thru_hole") and {"F.Cu", "B.Cu"} <= names:
+        names |= set(legacy._L.COPPER_LAYERS)
+    return frozenset(names)
+
+
+def _shape_key(g) -> tuple:
+    """Графика -> (вид, слой, ширина, точки) для сравнения с допуском."""
+    w = g.width or 0.0
+    if isinstance(g, Line):
+        pts = sorted([tuple(g.start), tuple(g.end)])
+        return ("line", g.layer, w, pts)
+    if isinstance(g, Circle):
+        return ("circle", g.layer, w, [tuple(g.center), (g.radius, 0.0)])
+    if isinstance(g, Arc):
+        return ("arc", g.layer, w, sorted([tuple(g.start), tuple(g.end)]) + [tuple(g.mid)])
+    if isinstance(g, Poly):
+        return ("poly", g.layer, w, [tuple(p) for p in g.points])
+    raise AssertionError(f"неожиданная графика {g!r}")
+
+
+def _match_lists(a: list[tuple], b: list[tuple], what: str, tol: float = TOL) -> None:
+    """Сравнить два набора графики с допуском (порядок не важен)."""
+    assert len(a) == len(b), f"{what}: {len(a)} != {len(b)}"
+    rest = list(b)
+    for ka in a:
+        for kb in rest:
+            if ka[:2] == kb[:2] and _close(ka[2], kb[2]) and len(ka[3]) == len(kb[3]) \
+                    and all(_pt_close(p, q, tol) for p, q in zip(ka[3], kb[3])):
+                rest.remove(kb)
+                break
+        else:
+            raise AssertionError(f"{what}: нет пары для {ka}")
+
+
+def _text_row(t) -> tuple:
+    return (t.text, t.layer, t.visible, round(t.angle % 360, 1))
+
+
+def assert_equivalent(a: Footprint, b: Footprint, *, arc_tol: float = TOL) -> None:
+    """Корпуса эквивалентны с точностью до округления к 0.1 mil и 0.1°."""
+    assert a.name == b.name
+    assert a.descr == b.descr and a.tags == b.tags
+    assert a.layer == b.layer
+    pa = sorted(a.pads, key=lambda p: (p.number, round(p.x, 2), round(p.y, 2)))
+    pb = sorted(b.pads, key=lambda p: (p.number, round(p.x, 2), round(p.y, 2)))
+    assert [p.number for p in pa] == [p.number for p in pb]
+    for p, q in zip(pa, pb):
+        assert (p.type, p.shape) == (q.type, q.shape), p.number
+        assert _pt_close(p.position, q.position), p.number
+        assert _pt_close(p.size, q.size), p.number
+        assert _close(p.angle % 360, q.angle % 360, 0.05), p.number
+        dp, dq = p.drill, q.drill
+        if p.type in ("smd", "connect"):
+            assert dq is None or dq.size == (0.0, 0.0)
+        else:
+            assert (dp is None) == (dq is None), p.number
+            if dp is not None:
+                assert dp.oval == dq.oval and _pt_close(dp.size, dq.size), p.number
+                assert _pt_close(dp.offset, dq.offset), p.number
+        assert _copper_norm(p.layers, p.type) == _copper_norm(q.layers, q.type), p.number
+    _match_lists([_shape_key(g) for g in a.graphics if not isinstance(g, Arc)],
+                 [_shape_key(g) for g in b.graphics if not isinstance(g, Arc)], "графика")
+    _match_lists([_shape_key(g) for g in a.graphics if isinstance(g, Arc)],
+                 [_shape_key(g) for g in b.graphics if isinstance(g, Arc)], "дуги", arc_tol)
+    for ta, tb in ((a.reference, b.reference), (a.value, b.value)):
+        assert _text_row(ta) == _text_row(tb)
+        assert _pt_close(ta.position, tb.position)
+        assert _pt_close(ta.font_size, tb.font_size)
+
+
+def _read_block(block: str, **kw) -> Footprint:
+    return one(HEADER + "$INDEX\n$EndINDEX\n" + block + "$EndLIBRARY\n", **kw)
+
+
+def _segments(data: bytes) -> dict:
+    """Разбор файла на заголовок, индекс, модули (по именам) и хвост — байтами."""
+    segs = legacy._split_library(data, "")
+    out: dict = {"head": b"", "index": b"", "modules": {}, "order": [], "tail": b""}
+    seen_module = False
+    for s in segs:
+        raw = b"".join(s.lines)
+        if s.kind == "module":
+            seen_module = True
+            out["modules"][s.name] = raw
+            out["order"].append(s.name)
+        elif s.kind == "index":
+            out["index"] = raw
+        elif s.kind == "end" or seen_module:
+            out["tail"] += raw
+        else:
+            out["head"] += raw
+    return out
+
+
+@pytest.fixture
+def lib_copy(legacy_mod, tmp_path) -> Path:
+    dst = tmp_path / "My_lib.mod"
+    dst.write_bytes(legacy_mod.read_bytes())
+    return dst
+
+
+def test_dumps_module_format(my_lib):
+    fp = next(f for f in my_lib if f.name == "mlt")
+    text = legacy.dumps_module(fp, edit_time=0x5F5E100)
+    lines = text.split("\n")
+    assert text.endswith("$EndMODULE  mlt\n") and lines[-1] == ""
+    assert lines[:8] == [
+        "$MODULE mlt", "Po 0 0 0 15 05F5E100 00000000 ~~", "Li mlt",
+        "Cd Корпус резистора МЛТ", "Kw mlt resistor", "Sc 00000000", "AR ", "Op 0 0 0"]
+    assert lines[8] == 'T0 0 -984 394 394 0 59 N V 21 N "REF**"'
+    assert lines[9] == 'T1 0 984 394 394 0 59 N V 21 N "VAL**"'
+    assert sorted(ln for ln in lines if ln.startswith("DS")) == sorted([
+        "DS -1476 -492 1476 -492 59 21", "DS 1476 -492 1476 492 59 21",
+        "DS 1476 492 -1476 492 59 21", "DS -1476 492 -1476 -492 59 21",
+        "DS -1969 0 -1476 0 59 21", "DS 1476 0 1969 0 59 21"])
+    i = lines.index("$PAD")
+    assert lines[i:i + 7] == ["$PAD", 'Sh "1" R 512 512 0 0 0', "Dr 315 0 0",
+                              "At STD N 00E0FFFF", 'Ne 0 ""', "Po -1969 0", "$EndPAD"]
+    # имя модуля можно переопределить
+    assert legacy.dumps_module(fp, name="R_MLT").startswith("$MODULE R_MLT\n")
+    assert "$EndMODULE  R_MLT\n" in legacy.dumps_module(fp, name="R_MLT")
+
+
+def test_dumps_module_bad_name(my_lib):
+    with pytest.raises(ValueError):
+        legacy.dumps_module(my_lib[0], name="два слова")
+    with pytest.raises(ValueError):
+        legacy.dumps_module(my_lib[0], name="")
+    with pytest.raises(TypeError):
+        legacy.dumps_module("dip14")  # type: ignore[arg-type]
+
+
+def test_dumps_module_roundtrip_fixture(my_lib):
+    for fp in my_lib:
+        issues: list = []
+        again = _read_block(legacy.dumps_module(fp, issues=issues))
+        assert issues == []
+        assert_equivalent(fp, again)
+
+
+def test_dumps_module_dip14_arc_and_hole(my_lib):
+    dip = next(f for f in my_lib if f.name == "dip14")
+    text = legacy.dumps_module(dip)
+    da = [ln for ln in text.split("\n") if ln.startswith("DA")]
+    assert len(da) == 1 and da[0].split()[1:3] == ["0", "-3445"]
+    assert abs(int(da[0].split()[5])) == 1800
+    snp = next(f for f in my_lib if f.name == "snp8")
+    text = legacy.dumps_module(snp)
+    assert text.count("At HOLE N 00E00001") == 2 and 'Sh "" C 1181 1181 0 0 0' in text
+
+
+@pytest.mark.parametrize("name", ["dip14", "mlt", "snp8"])
+def test_save_replace_unchanged(lib_copy, legacy_mod, name):
+    before = _segments(legacy_mod.read_bytes())
+    fp = next(f for f in legacy.read_library(lib_copy) if f.name == name)
+    legacy.save_to_library(lib_copy, fp)
+    data = lib_copy.read_bytes()
+    after = _segments(data)
+    # заголовок, индекс, соседние модули и хвост — байт в байт
+    assert after["head"] == before["head"]
+    assert after["index"] == before["index"]
+    assert after["tail"] == before["tail"]
+    assert after["order"] == before["order"]
+    for other in before["order"]:
+        if other != name:
+            assert after["modules"][other] == before["modules"][other]
+    # CRLF везде
+    assert data.count(b"\n") == data.count(b"\r\n")
+    # корпус тот же
+    again = next(f for f in legacy.read_library(lib_copy) if f.name == name)
+    assert_equivalent(fp, again)
+    # вторая запись того же корпуса стабильна (кроме времени правки в Po)
+    legacy.save_to_library(lib_copy, again)
+    strip = re.compile(rb"^Po 0 0 0 15 [0-9A-F]{8} ", re.M)
+    assert strip.sub(b"", _segments(lib_copy.read_bytes())["modules"][name]) == \
+        strip.sub(b"", after["modules"][name])
+
+
+def _test_footprint(name: str = "test_arc") -> Footprint:
+    """Корпус с дугой, прямоугольниками, окружностью, многоугольником, SMD и овальным
+    отверстием (все размеры кратны 0.1 mil не обязательно)."""
+    fp = Footprint.new(name, descr="Тестовый корпус", tags="test arc rect")
+    fp.reference.position = (0.0, -3.0)
+    fp.value.layer = "F.SilkS"
+    fp.value.position = (0.0, 3.0)
+    fp.value.angle = 90.0
+    fp.new_line((-2.0, -2.0), (2.0, -2.0), width=0.15)
+    fp.new_rect((-2.5, -1.5), (2.5, 1.5), width=0.2)
+    fp.new_rect((3.0, 3.0), (4.0, 4.0), width=0.0, fill=True)
+    fp.new_circle((0.0, 0.0), 1.0, width=0.1)
+    fp.new_arc((-1.0, 0.0), (0.0, -1.0), (1.0, 0.0), width=0.12)
+    fp.new_arc((5.0, 0.0), (6.0, 1.0), (7.0, 0.0), layer="Edge.Cuts", width=0.05)
+    fp.new_poly([(0.0, 5.0), (1.0, 6.0), (-1.0, 6.0)], width=0.0, fill=True)
+    fp.new_pad("1", "thru_hole", "rect", -2.54, 0.0, 1.6, drill=0.8)
+    fp.new_pad("2", "thru_hole", "oval", 2.54, 0.0, (1.6, 2.4), drill=(0.8, 1.2))
+    fp.new_pad("3", "smd", "rect", 0.0, 2.0, (1.0, 0.6), angle=90.0)
+    fp.new_pad("4", "thru_hole", "trapezoid", 0.0, -5.0, (2.0, 1.0), drill=0.5,
+               rect_delta=(0.0, 0.4))
+    fp.new_pad("", "np_thru_hole", "circle", 5.0, 5.0, 3.0, drill=3.0)
+    return fp
+
+
+def test_arc_rect_footprint_roundtrip():
+    fp = _test_footprint()
+    issues: list = []
+    text = legacy.dumps_module(fp, issues=issues)
+    assert [i.code for i in issues] == []
+    lines = text.split("\n")
+    # незалитый прямоугольник — 4 DS, залитый — DP из 4 точек
+    assert "DS -984 -591 984 -591 79 21" in lines
+    assert sum(1 for ln in lines if ln.startswith("DS")) == 1 + 4
+    assert sum(1 for ln in lines if ln.startswith("DP")) == 2
+    assert "DC 0 0 394 0 39 21" in lines
+    assert any(ln.startswith("DA ") and ln.endswith(" 28") for ln in lines)   # Edge.Cuts
+    assert "At SMD N 00888000" in lines           # F.Cu F.Paste F.Mask
+    assert "At HOLE N 00C0FFFF" in lines           # *.Cu *.Mask
+    assert "Dr 315 0 0 O 315 472" in lines
+    assert 'Sh "4" T 787 394 0 157 0' in lines
+    again = _read_block(text, compat="fixed")
+    # прямоугольник читается четырьмя отрезками, залитый — многоугольником
+    expected = fp.copy()
+    for g in expected.graphics:
+        if g.kind == "rect":
+            (x0, y0), (x1, y1) = g.start, g.end
+            if g.fill:
+                expected.new_poly([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], g.layer, g.width,
+                                  fill=True)
+            else:
+                for s, e in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
+                             ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+                    expected.new_line(s, e, g.layer, g.width)
+            expected.remove(g)
+    assert_equivalent(expected, again)
+    assert [g.fill for g in again.graphics if g.kind == "poly"] == [True, True]
+
+
+def test_unfilled_poly_curve_roundrect_custom():
+    fp = Footprint.new("approx")
+    fp.value.layer = "F.SilkS"
+    fp.new_poly([(0, 0), (1, 0), (1, 1)], width=0.1, fill=False)
+    fp.new_curve([(0, 0), (1, 2), (3, 2), (4, 0)], width=0.1)
+    fp.new_pad("1", "smd", "roundrect", 0, 0, (1.0, 0.5))
+    fp.new_pad("2", "smd", "custom", 2, 0, (0.5, 0.5), anchor="rect")
+    issues: list = []
+    text = legacy.dumps_module(fp, issues=issues)
+    codes = sorted(i.code for i in issues)
+    assert codes == ["legacy-write-curve", "legacy-write-pad-shape", "legacy-write-pad-shape"]
+    assert all(i.module == "approx" for i in issues)
+    again = _read_block(text)
+    lines = [g for g in again.graphics if g.kind == "line"]
+    # незалитый многоугольник — замкнутая цепочка из 3 отрезков, кривая — ломаная
+    n_curve = int(next(i for i in issues if i.code == "legacy-write-curve")
+                  .message.split("из ")[1].split()[0])
+    assert 4 <= n_curve <= 64
+    assert len(lines) == 3 + n_curve
+    assert not [g for g in again.graphics if g.kind == "poly"]
+    ends = {tuple(round(c, 2) for c in p) for g in lines for p in (g.start, g.end)}
+    assert {(0.0, 0.0), (4.0, 0.0), (1.0, 1.0)} <= ends
+    assert [(p.number, p.shape) for p in again.pads] == [("1", "rect"), ("2", "rect")]
+
+
+def test_texts_user_hidden_justify_overbar():
+    fp = Footprint.new("txt")
+    fp.value.layer = "F.SilkS"
+    fp.reference.text = "${REFERENCE}"
+    t = fp.new_text("~{RST} a~b", x=1.0, y=2.0, size=(0.8, 1.2), thickness=0.1)
+    t.justify = ["left", "bottom", "mirror"]
+    t.italic = True
+    fp.new_text("скрыт \"в\" \\ кавычках", x=-1.0, y=0.0, hide=True)
+    text = legacy.dumps_module(fp)
+    t2 = sorted((ln for ln in text.split("\n") if ln.startswith("T2")), reverse=True)
+    assert t2[0] == 'T2 394 787 472 315 0 39 M V 21 I "~RST~ a~~b" L B'
+    assert t2[1].startswith("T2 -394 0 ") and ' I 21 N "скрыт \\"в\\" \\\\ кавычках"' in t2[1]
+    assert 'T0 0 -197 394 394 0 59 N V 21 N "%R"' in text
+    again = _read_block(text)
+    user = [x for x in again.texts if x.kind == "user" and not x.is_property]
+    assert len(user) == 1
+    u = user[0]
+    assert (u.text, u.justify, u.italic) == ("~{RST} a~b", ["left", "bottom", "mirror"], True)
+    assert _pt_close(u.position, (1.0, 2.0)) and _pt_close(u.font_size, (0.8, 1.2))
+    hidden = [x for x in again.fields if x.name not in ("Reference", "Value", "Datasheet",
+                                                         "Description")]
+    assert [(h.text, h.visible) for h in hidden] == [("скрыт \"в\" \\ кавычках", False)]
+    assert again.reference.text == "${REFERENCE}"
+
+
+def test_fab_value_layer_mapped():
+    fp = Footprint.new("fab")          # Value по умолчанию на F.Fab
+    fp.new_line((0, 0), (1, 0), layer="F.Fab")
+    fp.new_line((0, 1), (1, 1), layer="F.CrtYd")
+    fp.new_line((0, 2), (1, 2), layer="User.3")
+    issues: list = []
+    text = legacy.dumps_module(fp, issues=issues)
+    assert [i.code for i in issues] == ["legacy-write-layer"] * 4
+    assert 'T1 0 394 394 394 0 59 N V 21 N "fab"' in text
+    again = _read_block(text)
+    assert again.value.layer == "F.SilkS"
+    assert sorted(g.layer for g in again.graphics) == ["Cmts.User", "Dwgs.User", "Eco1.User"]
+
+
+def test_back_side_footprint():
+    fp = Footprint.new("back", layer="B.Cu")
+    fp.reference.layer = "B.SilkS"
+    fp.reference.mirror = True
+    fp.value.layer = "B.SilkS"
+    fp.new_line((0, 0), (1, 0), layer="B.SilkS")
+    fp.new_pad("1", "smd", "rect", 0, 0, (1.0, 0.5), layers=["B.Cu", "B.Paste", "B.Mask"])
+    fp.new_pad("2", "thru_hole", "circle", 2, 0, 1.5, drill=0.8,
+               layers=["F&B.Cu", "*.Mask", "In2.Cu"])
+    fp.locked = True
+    text = legacy.dumps_module(fp, edit_time=0)
+    assert "Po 0 0 0 0 00000000 00000000 F~" in text
+    assert "At SMD N 00440001" in text and "At STD N 00C0FFFF" in text
+    assert "DS 0 0 394 0 47 20" in text
+    assert 'M V 20 N "REF**"' in text
+    issues: list = []
+    again = _read_block(text, compat="fixed", issues=issues)
+    assert again.layer == "B.Cu" and again.locked
+    assert again.reference.layer == "B.SilkS" and again.reference.mirror
+    assert again.pad("1").layers == ["B.Cu", "B.Mask", "B.Paste"]
+    assert [g.layer for g in again.graphics] == ["B.SilkS"]
+
+
+def test_module_attributes_overrides_and_model():
+    fp = _test_footprint("attrs")
+    fp.attrs = ["smd"]
+    fp.solder_mask_margin = 0.05
+    fp.clearance = 0.2
+    fp.pad("1").solder_paste_ratio = -0.1
+    fp.pad("1").die_length = 1.0
+    fp.new_model("shapes3D/dip14.wrl", offset=(2.54, 0, 0), rotate=(0, 0, 90))
+    issues: list = []
+    text = legacy.dumps_module(fp, issues=issues)
+    lines = text.split("\n")
+    assert "At SMD " in lines and ".SolderMask 20" in lines and ".LocalClearance 79" in lines
+    assert ".SolderPasteRatio -0.1" in lines
+    assert [i.code for i in issues] == ["legacy-write-lost"]
+    i = lines.index("$SHAPE3D")
+    assert lines[i:i + 6] == ["$SHAPE3D", 'Na "shapes3D/dip14.wrl"',
+                              "Sc 1.000000 1.000000 1.000000", "Of 0.100000 0.000000 0.000000",
+                              "Ro 0.000000 0.000000 90.000000", "$EndSHAPE3D"]
+    assert lines[i + 6] == "$EndMODULE  attrs"
+    again = _read_block(text, compat="fixed")
+    assert set(again.attrs) == {"smd"}
+    assert again.solder_mask_margin == pytest.approx(0.05, abs=TOL)
+    assert again.clearance == pytest.approx(0.2, abs=TOL)
+    assert again.pad("1").solder_paste_ratio == pytest.approx(-0.1)
+    assert again.models[0].path == "shapes3D/dip14.wrl"
+    assert again.models[0].offset == pytest.approx((2.54, 0, 0))
+
+
+def test_save_add_new_module(lib_copy, legacy_mod):
+    before = _segments(legacy_mod.read_bytes())
+    fp = _test_footprint()
+    legacy.save_to_library(lib_copy, fp)
+    data = lib_copy.read_bytes()
+    after = _segments(data)
+    assert after["head"] == before["head"] and after["tail"] == before["tail"]
+    assert after["order"] == ["dip14", "mlt", "snp8", "test_arc"]
+    assert after["index"] == b"$INDEX\r\ndip14\r\nmlt\r\nsnp8\r\ntest_arc\r\n$EndINDEX\r\n"
+    for name in before["order"]:
+        assert after["modules"][name] == before["modules"][name]
+    assert data.endswith(b"$EndMODULE  test_arc\r\n$EndLIBRARY\r\n")
+    assert data.count(b"\n") == data.count(b"\r\n")
+    fps = {f.name: f for f in legacy.read_library(lib_copy)}
+    assert sorted(fps) == ["dip14", "mlt", "snp8", "test_arc"]
+    assert fps["test_arc"].pads and len(fps["test_arc"].pads) == len(fp.pads)
+
+
+def test_save_rename(lib_copy, legacy_mod):
+    before = _segments(legacy_mod.read_bytes())
+    fp = next(f for f in legacy.read_library(lib_copy) if f.name == "mlt")
+    fp.name = "MLT_0.25"
+    fp.descr = "Резистор МЛТ-0,25"
+    legacy.save_to_library(lib_copy, fp, replace="mlt")
+    after = _segments(lib_copy.read_bytes())
+    assert after["order"] == ["dip14", "MLT_0.25", "snp8"]
+    assert after["index"] == b"$INDEX\r\ndip14\r\nMLT_0.25\r\nsnp8\r\n$EndINDEX\r\n"
+    assert after["modules"]["dip14"] == before["modules"]["dip14"]
+    assert after["modules"]["snp8"] == before["modules"]["snp8"]
+    again = {f.name: f for f in legacy.read_library(lib_copy)}
+    assert "mlt" not in again
+    assert_equivalent(fp, again["MLT_0.25"])
+
+
+def test_save_replace_missing_appends(lib_copy):
+    fp = next(f for f in legacy.read_library(lib_copy) if f.name == "mlt")
+    fp.name = "mlt_copy"
+    legacy.save_to_library(lib_copy, fp, replace="нет_такого")
+    assert _segments(lib_copy.read_bytes())["order"] == ["dip14", "mlt", "snp8", "mlt_copy"]
+
+
+def test_save_name_conflict(lib_copy, legacy_mod):
+    fps = {f.name: f for f in legacy.read_library(lib_copy)}
+    fp = fps["mlt"]
+    fp.name = "DIP14"                  # KiCad 2011 сравнивает имена без учёта регистра
+    with pytest.raises(ValueError, match="занято"):
+        legacy.save_to_library(lib_copy, fp, replace="mlt")
+    with pytest.raises(ValueError, match="занято"):
+        legacy.save_to_library(lib_copy, fp)
+    fp.name = "snp8"
+    with pytest.raises(ValueError, match="занято"):
+        legacy.save_to_library(lib_copy, fp, replace="mlt")
+    assert lib_copy.read_bytes() == legacy_mod.read_bytes()
+    # смена только регистра своего же имени — не конфликт
+    fp.name = "MLT"
+    legacy.save_to_library(lib_copy, fp, replace="mlt")
+    assert _segments(lib_copy.read_bytes())["order"] == ["dip14", "MLT", "snp8"]
+
+
+def test_save_new_file(tmp_path):
+    path = tmp_path / "new.mod"
+    fp = _test_footprint()
+    legacy.save_to_library(path, fp)
+    data = path.read_bytes()
+    assert data.count(b"\n") == data.count(b"\r\n")
+    text = data.decode("utf-8")
+    assert re.match(r"PCBNEW-LibModule-V1  \S+ \d\d\.\d\d\.\d\d \d\d:\d\d:\d\d\r\n"
+                    r"# encoding utf-8\r\n\$INDEX\r\ntest_arc\r\n\$EndINDEX\r\n"
+                    r"\$MODULE test_arc\r\n", text)
+    assert text.endswith("$EndMODULE  test_arc\r\n$EndLIBRARY\r\n")
+    assert legacy.is_legacy(data)
+    [again] = legacy.read_library(path)
+    assert again.name == "test_arc" and len(again.pads) == len(fp.pads)
+    # второй корпус — добавляется в ту же библиотеку
+    legacy.save_to_library(path, _test_footprint("second"))
+    assert [f.name for f in legacy.read_library(path)] == ["second", "test_arc"]
+    assert _segments(path.read_bytes())["index"] == \
+        b"$INDEX\r\ntest_arc\r\nsecond\r\n$EndINDEX\r\n"
+
+
+def test_save_empty_file_is_new_library(tmp_path):
+    path = tmp_path / "empty.mod"
+    path.write_bytes(b"")
+    legacy.save_to_library(path, _test_footprint())
+    assert [f.name for f in legacy.read_library(path)] == ["test_arc"]
+
+
+def test_save_keeps_lf(lib_copy):
+    lf = lib_copy.read_bytes().replace(b"\r\n", b"\n")
+    lib_copy.write_bytes(lf)
+    before = _segments(lf)
+    fp = next(f for f in legacy.read_library(lib_copy) if f.name == "dip14")
+    legacy.save_to_library(lib_copy, fp)
+    legacy.save_to_library(lib_copy, _test_footprint())
+    data = lib_copy.read_bytes()
+    assert b"\r" not in data
+    after = _segments(data)
+    assert after["head"] == before["head"]
+    assert after["modules"]["mlt"] == before["modules"]["mlt"]
+    assert after["index"] == b"$INDEX\ndip14\nmlt\nsnp8\ntest_arc\n$EndINDEX\n"
+
+
+def test_save_without_endlibrary_and_index(tmp_path):
+    path = tmp_path / "odd.mod"
+    src = HEADER + module("a", "T0 0 0 400 400 0 60 N V 21 N \"A\"").rstrip("\n")
+    path.write_text(src, encoding="utf-8")
+    legacy.save_to_library(path, _test_footprint("b"))
+    data = path.read_text(encoding="utf-8")
+    assert data.startswith(HEADER + "$INDEX\na\nb\n$EndINDEX\n$MODULE a\n")
+    assert "$EndMODULE a\n$MODULE b\n" in data and data.endswith("$EndLIBRARY\n")
+    assert [f.name for f in legacy.read_library(path)] == ["a", "b"]
+
+
+def test_save_rejects_bad_files(tmp_path):
+    bad = tmp_path / "bad.mod"
+    bad.write_bytes(b"not a library\n")
+    with pytest.raises(LegacyFormatError):
+        legacy.save_to_library(bad, _test_footprint())
+    assert bad.read_bytes() == b"not a library\n"
+    mm = tmp_path / "mm.mod"
+    mm.write_text(lib(module("a"), units_mm=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="Units mm"):
+        legacy.save_to_library(mm, _test_footprint())
+    broken = tmp_path / "broken.mod"
+    broken.write_text(HEADER + "$INDEX\n$EndINDEX\n$MODULE a\nPo 0 0 0 15 0 0 ~~\n",
+                      encoding="utf-8")
+    with pytest.raises(LegacyFormatError):
+        legacy.save_to_library(broken, _test_footprint())
+
+
+def test_save_preserves_invalid_utf8_neighbours(tmp_path):
+    path = tmp_path / "bytes.mod"
+    raw = (HEADER.encode() + b"$INDEX\nx\n$EndINDEX\n$MODULE x\nPo 0 0 0 15 0 0 ~~\n"
+           b"Cd \xff\xfe bytes\n$EndMODULE x\n$EndLIBRARY\n")
+    path.write_bytes(raw)
+    legacy.save_to_library(path, _test_footprint("y"))
+    data = path.read_bytes()
+    assert b"$MODULE x\nPo 0 0 0 15 0 0 ~~\nCd \xff\xfe bytes\n$EndMODULE x\n" in data
+    assert [f.name for f in legacy.read_library(path)] == ["x", "y"]

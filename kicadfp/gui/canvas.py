@@ -112,6 +112,11 @@ _PSEUDO_LAYERS = (HOLES_LAYER, PAD_NUMBERS_LAYER)
 _SCENE_EXTENT = 1000.0
 # Допуск попадания щелчка, пикселей.
 _PICK_PX = 4.0
+# Полусторона ручки вершины выделенной фигуры и допуск её захвата, пикселей.
+_HANDLE_PX = 4.0
+_HANDLE_PICK_PX = 7.0
+# Радиус «магнита» к вершинам фигур и центрам площадок, пикселей.
+_MAGNET_PX = 8.0
 # Минимальный шаг сетки на экране, пикселей (мельче — шаг удваивается).
 _MIN_GRID_PX = 6.0
 # Поле при «вписать», доля размера и минимум в мм.
@@ -271,6 +276,67 @@ def _graphic_path(g: Graphic) -> tuple[QPainterPath, bool]:
             for p in pts[1:]:
                 path.lineTo(_pt(p))
     return path, closed
+
+
+def vertex_handles(g: Any) -> list[tuple[float, float]]:
+    """Точки фигуры, за которые её можно растягивать мышью (пусто — не растягивается):
+    у линии — концы, у прямоугольника — четыре угла, у окружности — центр (сдвигает её
+    целиком) и точка на окружности (радиус), у дуги — начало, середина и конец, у
+    многоугольника без дуг и кривой Безье — вершины."""
+    try:
+        if isinstance(g, Line):
+            return [tuple(g.start), tuple(g.end)]
+        if isinstance(g, Rect):
+            (x1, y1), (x2, y2) = g.start, g.end
+            return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+        if isinstance(g, Circle):
+            return [tuple(g.center), tuple(g.end)]
+        if isinstance(g, Arc):
+            return [tuple(g.start), tuple(g.mid), tuple(g.end)]
+        if isinstance(g, Poly):
+            if any(kind != "xy" for kind, _v in g._segments()):  # noqa: SLF001
+                return []
+            return [tuple(v) for v in g.points]
+        if isinstance(g, Curve):
+            return [tuple(v) for v in g.points]
+    except Exception:  # noqa: BLE001 — повреждённая фигура просто не растягивается
+        return []
+    return []
+
+
+def moved_vertex(g: Graphic, index: int, point: tuple[float, float]) -> Graphic:
+    """Копия фигуры ``g`` с вершиной ``index`` (см. :func:`vertex_handles`) в точке
+    ``point``; исходная фигура не меняется. У прямоугольника противоположный угол
+    остаётся на месте, центр окружности сдвигает её целиком."""
+    handles = vertex_handles(g)
+    if not 0 <= index < len(handles):
+        raise IndexError(f"у фигуры нет вершины {index}")
+    p = (float(point[0]), float(point[1]))
+    c: Any = g.copy()
+    if isinstance(c, Line):
+        if index == 0:
+            c.start = p
+        else:
+            c.end = p
+    elif isinstance(c, Rect):
+        opposite = handles[(index + 2) % 4]
+        c.start = p
+        c.end = opposite
+    elif isinstance(c, Circle):
+        if index == 0:
+            cx, cy = handles[0]
+            c.move(p[0] - cx, p[1] - cy)
+        else:
+            c.end = p
+    elif isinstance(c, Arc):
+        pts = list(handles)
+        pts[index] = p
+        c.set_points(*pts)
+    else:
+        pts = list(handles)
+        pts[index] = p
+        c.points = pts
+    return c
 
 
 def _safe_fill(g: Graphic) -> bool:
@@ -512,6 +578,18 @@ class _Drag:
     delta: tuple[float, float] = (0.0, 0.0)
 
 
+@dataclass
+class _VertexDrag:
+    """Состояние растягивания фигуры за вершину левой кнопкой."""
+
+    element: Any
+    index: int
+    press_view: QPointF
+    started: bool = False
+    point: tuple[float, float] | None = None
+    preview: Any = None
+
+
 # ---------------------------------------------------------------------------------------------
 # Канва
 # ---------------------------------------------------------------------------------------------
@@ -530,9 +608,19 @@ class PreviewCanvas(QGraphicsView):
     :meth:`element_at` — элемент модели под точкой сцены, :meth:`highlight_item` —
     подсветка выделения, :meth:`scene_layers` — слои, на которых что-то нарисовано.
 
+    Правка мышью: элемент перетаскивается левой кнопкой; у выделенной фигуры на вершинах
+    рисуются ручки (:func:`vertex_handles`) — за них фигуру можно растягивать. Инструмент
+    «линия» (:attr:`tool` ``= "line"``): щелчки ставят точки ломаной, каждый отрезок
+    испускает ``line_drawn``; правая кнопка, двойной щелчок или Esc заканчивают ломаную,
+    повторно — выключают инструмент. Точки притягиваются к вершинам фигур и центрам
+    площадок (:meth:`snap_point`), иначе — к сетке; с Shift отрезок строго горизонтален или
+    вертикален.
+
     Сигналы: ``cursor_moved(float, float)`` — координаты курсора в мм;
     ``zoom_changed(float)``; ``grid_changed(float)``; ``layers_changed()`` — изменилась
-    видимость слоёв; ``rebuilt()`` — сцена перестроена.
+    видимость слоёв; ``rebuilt()`` — сцена перестроена; ``line_drawn(object, object)`` —
+    нарисован отрезок (начало и конец, мм); ``tool_changed(object)`` — сменился
+    инструмент (``"line"`` или ``None``).
     """
 
     cursor_moved = Signal(float, float)
@@ -540,6 +628,8 @@ class PreviewCanvas(QGraphicsView):
     grid_changed = Signal(float)
     layers_changed = Signal()
     rebuilt = Signal()
+    line_drawn = Signal(object, object)
+    tool_changed = Signal(object)
 
     def __init__(self, document: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -553,6 +643,10 @@ class PreviewCanvas(QGraphicsView):
         self._elements: dict[int, Any] = {}
         self._highlight: QGraphicsPathItem | None = None
         self._drag: _Drag | None = None
+        self._vdrag: _VertexDrag | None = None
+        self._tool: str | None = None
+        self._line_start: tuple[float, float] | None = None
+        self._cursor: tuple[float, float] | None = None
         self._pan_last: QPointF | None = None
         self._pan_button = Qt.MouseButton.NoButton
         self._space_down = False
@@ -755,6 +849,7 @@ class PreviewCanvas(QGraphicsView):
         """Перестроить сцену по модели документа (выделение, масштаб и положение вида
         сохраняются; идущее перетаскивание отменяется)."""
         self._drag = None
+        self._vdrag = None
         scene = self.scene()
         self._highlight = None
         scene.clear()
@@ -1002,6 +1097,8 @@ class PreviewCanvas(QGraphicsView):
 
     def _on_document_changed(self) -> None:
         self._drag = None
+        self._vdrag = None
+        self._line_start = None
         self._fit_pending = True
 
     # --- масштаб и вид --------------------------------------------------------------------------
@@ -1202,6 +1299,176 @@ class PreviewCanvas(QGraphicsView):
             cmd = ReplaceNodeCommand(self._doc, el.node.copy(), moved.node, text, target=el)
         return bool(self._doc.apply(cmd))
 
+    # --- привязка, ручки вершин, инструмент «линия» ---------------------------------------------
+    def snap_point(self, pos: QPointF | tuple[float, float], *, exclude: Any = None,
+                   ortho_from: tuple[float, float] | None = None) -> tuple[float, float]:
+        """Точка для правки мышью по точке сцены ``pos`` (мм): вершина фигуры или центр
+        площадки ближе :data:`_MAGNET_PX` пикселей (кроме элемента ``exclude``), иначе —
+        узел сетки (если привязка включена). ``ortho_from`` — отрезок от этой точки
+        делается горизонтальным или вертикальным (по большей проекции)."""
+        x, y = (float(pos.x()), float(pos.y())) if isinstance(pos, QPointF) \
+            else (float(pos[0]), float(pos[1]))
+        if ortho_from is not None:
+            ox, oy = ortho_from
+            if abs(x - ox) >= abs(y - oy):
+                y = oy
+            else:
+                x = ox
+        fp = self._doc.fp
+        if fp is not None:
+            tol = _MAGNET_PX / max(self.zoom, 1e-9)
+            best: tuple[float, float] | None = None
+            best_d = tol
+            candidates: list[tuple[float, float]] = []
+            for g in fp.graphics:
+                if exclude is not None and g.node is getattr(exclude, "node", None):
+                    continue
+                if self._visible(g.layer):
+                    candidates.extend(vertex_handles(g))
+            for pad in fp.pads:
+                if exclude is not None and pad.node is getattr(exclude, "node", None):
+                    continue
+                candidates.append(tuple(pad.position))
+            for cx, cy in candidates:
+                if ortho_from is not None and abs(cx - ortho_from[0]) > 1e-9 \
+                        and abs(cy - ortho_from[1]) > 1e-9:
+                    continue  # магнит не ломает горизонталь/вертикаль
+                d = math.hypot(cx - x, cy - y)
+                if d <= best_d:
+                    best, best_d = (float(cx), float(cy)), d
+            if best is not None:
+                return best
+        if self._snap and self._grid > 0:
+            sx, sy = _geo.snap(x, self._grid), _geo.snap(y, self._grid)
+            if ortho_from is not None:
+                if abs(x - ortho_from[0]) < 1e-12:
+                    sx = ortho_from[0]
+                if abs(y - ortho_from[1]) < 1e-12:
+                    sy = ortho_from[1]
+            return (sx, sy)
+        return (_geo.round_mm(x, 4), _geo.round_mm(y, 4))
+
+    def handle_at(self, pos: QPointF) -> int | None:
+        """Номер ручки вершины выделенной фигуры под точкой сцены ``pos`` (``None`` — нет)."""
+        sel = self._doc.selected
+        if not isinstance(sel, Graphic) or not self.items_for(sel):
+            return None
+        tol = _HANDLE_PICK_PX / max(self.zoom, 1e-9)
+        best, best_d = None, tol
+        for i, (hx, hy) in enumerate(vertex_handles(sel)):
+            d = max(abs(hx - pos.x()), abs(hy - pos.y()))
+            if d <= best_d:
+                best, best_d = i, d
+        return best
+
+    @property
+    def tool(self) -> str | None:
+        """Инструмент мыши: ``"line"`` — рисование линий, ``None`` — выбор и перетаскивание."""
+        return self._tool
+
+    def set_tool(self, tool: str | None) -> None:
+        """Включить инструмент ``"line"`` или выключить (``None``)."""
+        if tool not in (None, "line"):
+            raise ValueError(f"неизвестный инструмент: {tool!r}")
+        if tool == self._tool:
+            return
+        self.cancel_drag()
+        self._vdrag = None
+        self._tool = tool
+        self._line_start = None
+        if tool is None:
+            self.viewport().unsetCursor()
+        else:
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self.viewport().update()
+        self.tool_changed.emit(tool)
+
+    @property
+    def line_start(self) -> tuple[float, float] | None:
+        """Начало текущего отрезка инструмента «линия» (``None`` — ждём первую точку)."""
+        return self._line_start
+
+    def line_click(self, pos: QPointF | tuple[float, float], *, ortho: bool = False) -> None:
+        """Щелчок инструментом «линия» в точке сцены ``pos``: первая точка — начало,
+        следующие — концы отрезков ломаной (``line_drawn``). ``ortho`` — как с Shift."""
+        start = self._line_start
+        p = self.snap_point(pos, ortho_from=start if ortho else None)
+        if start is not None and math.hypot(p[0] - start[0], p[1] - start[1]) > 1e-9:
+            self.line_drawn.emit(start, p)
+        self._line_start = p
+        self.viewport().update()
+
+    def finish_line(self) -> bool:
+        """Закончить ломаную (инструмент остаётся включённым); ``False`` — ломаной не было."""
+        if self._line_start is None:
+            return False
+        self._line_start = None
+        self.viewport().update()
+        return True
+
+    def _cancel_vertex_drag(self) -> None:
+        vd = self._vdrag
+        self._vdrag = None
+        if vd is not None:
+            for it in self.items_for(vd.element):
+                it.setVisible(True)
+            if self._highlight is not None:
+                self._highlight.setVisible(True)
+            self.viewport().update()
+
+    def _commit_vertex_drag(self, vd: _VertexDrag) -> bool:
+        el = vd.element
+        if vd.preview is None or vd.point is None:
+            return False
+        old = vertex_handles(el)[vd.index]
+        if math.hypot(vd.point[0] - old[0], vd.point[1] - old[1]) < 1e-9:
+            return False
+        cmd = ReplaceNodeCommand(self._doc, el.node.copy(), vd.preview.node,
+                                 f"растягивание {describe_item(el)}", target=el)
+        return bool(self._doc.apply(cmd))
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
+        """Ручки вершин выделенной фигуры, превью растягивания и отрезка инструмента."""
+        super().drawForeground(painter, rect)
+        painter.save()
+        try:
+            px = 1.0 / max(self.zoom, 1e-9)
+            color = _qcolor("selection", 1.0)
+            vd = self._vdrag
+            if vd is not None and vd.preview is not None:
+                path, _closed = _graphic_path(vd.preview)
+                pen = QPen(color)
+                pen.setWidthF(2.0)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+            sel = vd.preview if vd is not None and vd.preview is not None else self._doc.selected
+            if self._tool is None and isinstance(sel, Graphic) and \
+                    (vd is not None or self.items_for(sel)) and \
+                    (self._drag is None or not self._drag.started):
+                h = _HANDLE_PX * px
+                pen = QPen(color)
+                pen.setWidthF(1.5)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.setBrush(QBrush(_qcolor("background", 1.0)))
+                for hx, hy in vertex_handles(sel):
+                    painter.drawRect(QRectF(hx - h, hy - h, 2 * h, 2 * h))
+            if self._tool == "line" and self._cursor is not None:
+                cx, cy = self._cursor
+                pen = QPen(color)
+                pen.setWidthF(1.5)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                if self._line_start is not None:
+                    painter.drawLine(QLineF(_pt(self._line_start), QPointF(cx, cy)))
+                c = 6.0 * px
+                painter.drawLine(QLineF(cx - c, cy, cx + c, cy))
+                painter.drawLine(QLineF(cx, cy - c, cx, cy + c))
+        finally:
+            painter.restore()
+
     # --- мышь -----------------------------------------------------------------------------------
     def _start_pan(self, pos: QPointF, button: Qt.MouseButton) -> None:
         self._pan_last = QPointF(pos)
@@ -1234,9 +1501,24 @@ class PreviewCanvas(QGraphicsView):
             self._start_pan(pos, button)
             event.accept()
             return
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self._tool == "line":
+            if button == Qt.MouseButton.LeftButton:
+                self.line_click(self.map_to_scene(pos), ortho=shift)
+            elif button == Qt.MouseButton.RightButton:
+                if not self.finish_line():
+                    self.set_tool(None)
+            event.accept()
+            return
         if button == Qt.MouseButton.LeftButton:
             self.cancel_drag()
+            self._cancel_vertex_drag()
             sp = self.map_to_scene(pos)
+            index = self.handle_at(sp)
+            if index is not None:
+                self._vdrag = _VertexDrag(self._doc.selected, index, QPointF(pos))
+                event.accept()
+                return
             el = self.element_at(sp)
             if self._doc.fp is not None:
                 try:
@@ -1261,6 +1543,34 @@ class PreviewCanvas(QGraphicsView):
             self._pan_to(pos)
             event.accept()
             return
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self._tool == "line":
+            self._cursor = self.snap_point(sp, ortho_from=self._line_start if shift else None)
+            self.viewport().update()
+            event.accept()
+            return
+        vd = self._vdrag
+        if vd is not None:
+            if not vd.started:
+                if (pos - vd.press_view).manhattanLength() < QApplication.startDragDistance():
+                    event.accept()
+                    return
+                vd.started = True
+                for it in self.items_for(vd.element):
+                    it.setVisible(False)
+                if self._highlight is not None:
+                    self._highlight.setVisible(False)
+            ortho = None
+            if shift and isinstance(vd.element, Line):
+                ortho = vertex_handles(vd.element)[1 - vd.index]
+            vd.point = self.snap_point(sp, exclude=vd.element, ortho_from=ortho)
+            try:
+                vd.preview = moved_vertex(vd.element, vd.index, vd.point)
+            except (ValueError, TypeError):
+                vd.preview = None
+            self.viewport().update()
+            event.accept()
+            return
         d = self._drag
         if d is not None:
             if not d.started:
@@ -1278,6 +1588,13 @@ class PreviewCanvas(QGraphicsView):
         button = event.button()
         if self._pan_last is not None and button == self._pan_button:
             self._end_pan()
+            event.accept()
+            return
+        if button == Qt.MouseButton.LeftButton and self._vdrag is not None:
+            vd = self._vdrag
+            self._cancel_vertex_drag()
+            if vd.started:
+                self._commit_vertex_drag(vd)
             event.accept()
             return
         if button == Qt.MouseButton.LeftButton and self._drag is not None:
@@ -1314,6 +1631,15 @@ class PreviewCanvas(QGraphicsView):
             return
         if key == Qt.Key.Key_Escape and self._drag is not None:
             self.cancel_drag()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape and self._vdrag is not None:
+            self._cancel_vertex_drag()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape and self._tool is not None:
+            if not self.finish_line():
+                self.set_tool(None)
             event.accept()
             return
         if key == Qt.Key.Key_Home:

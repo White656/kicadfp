@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDockWidget, QLineEdit,  #
                                QMessageBox, QWidget)
 
 import kicadfp  # noqa: E402
-from kicadfp import generators, io, sexpr  # noqa: E402
+from kicadfp import generators, io, legacy, sexpr  # noqa: E402
 from kicadfp.gui import main as gui_main  # noqa: E402
 from kicadfp.gui.canvas import (HOLES_LAYER, LAYER_ROLE, PAD_NUMBERS_LAYER,  # noqa: E402
                                 PreviewCanvas)
@@ -106,6 +106,7 @@ def make(qtbot, settings, rec):
         w.show_error = rec.show_error
         w.exec_dialog = rec.exec_dialog
         w.ask_open_file = w.ask_save_file = w.ask_directory = w.ask_text = _unexpected
+        w.ask_item = _unexpected
         w.ask_save_changes = _unexpected
         w.exec_menu = _unexpected
         w.library_tree.show_errors = False
@@ -550,10 +551,20 @@ def test_open_syntax_error_shows_line_and_position(win, rec, tmp_path):
 def test_open_missing_file_and_legacy(win, rec, tmp_path):
     assert win.open_file(tmp_path / "нет.kicad_mod") is False
     assert "не найден" in rec.errors[-1][1]
-    # .mod из нескольких корпусов — сообщение, корпус не открыт
+    # .mod из нескольких корпусов — выбор корпуса; отмена — корпус не открыт, без ошибки
     legacy_lib = FIXTURES / "legacy_mod" / "My_lib.mod"
+    names = [fp.name for fp in legacy.read_library(legacy_lib)]
+    asked = []
+    win.ask_item = lambda title, label, items: asked.append(items)
     assert win.open_path(legacy_lib) is False
-    assert len(rec.errors) == 2 and win.document.fp is None
+    assert asked == [names] and len(rec.errors) == 1 and win.document.fp is None
+    # выбранный корпус открывается привязанным к модулю библиотеки
+    win.ask_item = lambda title, label, items: items[-1]
+    assert win.open_path(legacy_lib) is True
+    assert win.document.fp.name == names[-1] and win.document.path is None
+    assert win.document.legacy_source == (legacy_lib.resolve(), names[-1])
+    assert not win.document.is_modified and len(rec.errors) == 1
+    win.ask_save_changes = lambda: "discard"
     # .mod с одним корпусом — открывается как новый несохранённый (путь документа пуст)
     lines = legacy_lib.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n").split("\n")
     start = next(i for i, s in enumerate(lines) if s.startswith("$MODULE"))
@@ -565,7 +576,7 @@ def test_open_missing_file_and_legacy(win, rec, tmp_path):
     doc = win.document
     assert doc.fp.name == "dip14" and doc.path is None and doc.is_modified
     assert win.windowTitle() == "kicadfp — dip14 [*]" and win.isWindowModified()
-    assert win.file_label.text() == "не сохранён"
+    assert win.file_label.text() == "one.mod : dip14"
     assert "старый формат" in win.statusBar().currentMessage()
     assert mod in win.library_tree.files and win.recent_files()[0] == str(mod)
 
@@ -1269,3 +1280,95 @@ def test_default_question_boxes(qtbot, settings):
     assert w.exec_dialog(AboutDialog(w)) is False
     _answer_modal(lambda box: box.accept())
     assert w.exec_dialog(AboutDialog(w)) is True
+
+
+# ---------------------------------------------------------------------------------------------
+# Рисование линий, копирование
+# ---------------------------------------------------------------------------------------------
+
+def test_draw_lines_with_hotkey(win):
+    open_dip(win)
+    c = win.canvas
+    c.grid = 1.0
+    doc = win.document
+    doc.select(None)
+    layer, width = win._line_style()        # как у последней линии корпуса
+    n = len(doc.fp.graphics)
+    c.setFocus()
+    QTest.keyClick(c, Qt.Key.Key_L)
+    assert c.tool == "line" and win.act_draw_line.isChecked()
+    for x, y in ((20, 20), (25, 20), (25, 25)):
+        QTest.mouseClick(c.viewport(), LEFT, NOMOD, vp(c, x, y))
+    new = [g for g in doc.fp.graphics if isinstance(g, Line)][-2:]
+    assert len(doc.fp.graphics) == n + 2
+    assert [(g.start, g.end) for g in new] == [((20, 20), (25, 20)), ((25, 20), (25, 25))]
+    assert all(g.layer == layer and g.width == width for g in new)
+    assert doc.undo_stack.count() == 2                          # отрезок — шаг отмены
+    # двойной щелчок заканчивает ломаную, Esc выключает инструмент
+    QTest.mouseDClick(c.viewport(), LEFT, NOMOD, vp(c, 25, 25))
+    assert c.line_start is None and c.tool == "line"
+    QTest.keyClick(c, Qt.Key.Key_Escape)
+    assert c.tool is None and not win.act_draw_line.isChecked()
+    doc.undo()
+    doc.undo()
+    assert len(doc.fp.graphics) == n
+
+
+def test_copy_paste_duplicate(win):
+    open_dip(win)
+    doc = win.document
+    c = win.canvas
+    c.grid = 1.0
+    pad = doc.fp.pads[0]
+    n = len(doc.fp.pads)
+    doc.select(pad)
+    assert win.act_copy.isEnabled() and not win.act_paste.isEnabled()
+    assert win.copy_selected() is True and win.act_paste.isEnabled()
+    dup = win.duplicate_selected()
+    x, y = pad.position
+    assert dup.position == (pytest.approx(x + 1), pytest.approx(y + 1))
+    assert dup.number == str(n + 1) and doc.selected == dup
+    pasted = win.paste(at=(30.0, 30.0))
+    assert pasted.position == (30.0, 30.0) and pasted.number == str(n + 2)
+    assert len(doc.fp.pads) == n + 2 and pad.position == (x, y)
+    # фигура вставляется опорной точкой (началом) в указанную точку
+    line = next(g for g in doc.fp.graphics if isinstance(g, Line))
+    doc.select(line)
+    win.copy_selected()
+    new = win.paste(at=(10.0, 10.0))
+    dx, dy = 10.0 - line.start[0], 10.0 - line.start[1]
+    assert new.start == (10.0, 10.0)
+    assert new.end == (pytest.approx(line.end[0] + dx), pytest.approx(line.end[1] + dy))
+    # Reference/Value не копируются
+    doc.select(next(t for t in doc.fp.texts if t.kind == "reference"))
+    assert win.copy_selected() is False
+    doc.undo()
+    assert new not in list(doc.fp.graphics)
+
+
+def test_save_back_into_multi_footprint_mod(win, rec, tmp_path):
+    src = FIXTURES / "legacy_mod" / "My_lib.mod"
+    lib = tmp_path / "My_lib.mod"
+    shutil.copy(src, lib)
+    orig = lib.read_bytes()
+    names = [fp.name for fp in legacy.read_library(lib)]
+    win.ask_item = lambda title, label, items: names[1]
+    assert win.open_path(lib) is True
+    doc = win.document
+    assert win.file_label.text() == f"My_lib.mod : {names[1]}"
+    pad = doc.fp.pads[0]
+    doc.apply(SetAttrCommand(doc, pad, "x", 10.0))
+    assert doc.is_modified
+    assert win.save() is True and not doc.is_modified and not rec.errors
+    fps = {fp.name: fp for fp in legacy.read_library(lib)}
+    assert list(fps) == names
+    assert fps[names[1]].pads[0].position[0] == pytest.approx(10.0, abs=0.003)
+    data = lib.read_bytes()
+
+    def block(d: bytes, name: str) -> bytes:
+        i = d.index(b"$MODULE " + name.encode())
+        return d[i:d.index(b"$EndMODULE", i)]
+
+    for other in (names[0], names[2]):                         # соседи — байт в байт
+        assert block(data, other) == block(orig, other)
+    assert data.count(b"\r\n") == data.count(b"\n")          # CRLF сохранён

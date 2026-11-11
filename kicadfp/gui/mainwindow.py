@@ -48,6 +48,8 @@ Ctrl+Shift+Z (Ctrl+Y) — повторить; Del — удалить; F7 — п�
   ``(заголовок, фильтр, предлагаемый путь)``, :attr:`MainWindow.ask_directory`
   ``(заголовок)`` — путь или ``None`` (``QFileDialog``);
 * :attr:`MainWindow.ask_text` ``(заголовок, подпись, текст)`` — строка или ``None``;
+* :attr:`MainWindow.ask_item` ``(заголовок, подпись, варианты)`` — выбранный вариант или
+  ``None`` (например, корпус из старой библиотеки ``.mod``);
 * :attr:`MainWindow.ask_save_changes` ``()`` — ``"save"``, ``"discard"`` или ``"cancel"``;
 * :attr:`MainWindow.show_error` ``(заголовок, текст)`` — сообщение об ошибке
   (``QMessageBox``). Ошибка разбора файла показывается с позицией: «строка N, позиция M: …»;
@@ -87,8 +89,8 @@ from typing import Any
 from PySide6.QtCore import (QEvent, QMimeData, QObject, QPoint, QPointF, QRectF, QSettings, QSize,
                             Qt, QTimer)
 from PySide6.QtGui import (QAction, QActionGroup, QCloseEvent, QColor, QContextMenuEvent,
-                           QDragEnterEvent, QDropEvent, QFont, QIcon, QKeyEvent, QKeySequence,
-                           QMouseEvent, QPainter, QPalette, QPen, QPixmap, QShowEvent)
+                           QCursor, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeyEvent,
+                           QKeySequence, QMouseEvent, QPainter, QPalette, QPen, QPixmap, QShowEvent)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -97,14 +99,17 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QVBoxLayout, QWidget)
 
 from .. import geometry as _geo
+from .. import legacy as _legacy
 from .. import layers as _L
 from .. import render as _render
+from ..io import LegacyLibraryError
 from ..library import FOOTPRINT_EXT, Library, sanitize_name
 from ..model import Circle, Footprint, Graphic, Line, Model, Pad, Rect, Text
 from ..sexpr import SexprSyntaxError
 from .app import APP_NAME, ORGANIZATION_NAME, app_icon
 from .canvas import GRID_STEPS, HOLES_LAYER, PAD_NUMBERS_LAYER, PreviewCanvas
-from .commands import AddItemCommand, BatchCommand, OperationCommand, RemoveItemCommand
+from .commands import (AddItemCommand, BatchCommand, OperationCommand, RemoveItemCommand,
+                       describe_item)
 from .dialogs import (RENUMBER_ORDERS, AboutDialog, GenerateDialog, ItemPropertiesDialog,
                       PadBatchDialog, ValidateDialog)
 from .document import FootprintDocument
@@ -129,7 +134,7 @@ SETTINGS_ENV = "KICADFP_SETTINGS"
 #: Фильтр диалога «Открыть файл».
 OPEN_FILTER = "Корпуса KiCad (*.kicad_mod *.mod *.emp);;Все файлы (*)"
 #: Фильтр диалога «Сохранить как».
-SAVE_FILTER = "Корпус KiCad (*.kicad_mod)"
+SAVE_FILTER = "Корпус KiCad (*.kicad_mod);;Старая библиотека KiCad 2011 (*.mod)"
 #: Фильтр диалога «Экспорт SVG».
 SVG_FILTER = "Изображение SVG (*.svg)"
 #: Фильтр диалога «Экспорт PNG».
@@ -773,6 +778,8 @@ class MainWindow(QMainWindow):
         self._recent: list[str] = []
         self._last_dir = ""
         self._validate_dialog: ValidateDialog | None = None
+        # Скопированный элемент (отсоединённая копия) для «Вставить»/«Дублировать».
+        self._clipboard: Any = None
         self._properties_pending = False
         self._first_show = True
         self._state_restored = False
@@ -789,6 +796,8 @@ class MainWindow(QMainWindow):
         self.ask_directory: Callable[[str], str | None] = self._ask_directory
         #: Ввод строки: ``ask_text(заголовок, подпись, текст) -> строка | None``.
         self.ask_text: Callable[[str, str, str], str | None] = self._ask_text
+        #: Выбор из списка: ``ask_item(заголовок, подпись, варианты) -> вариант | None``.
+        self.ask_item: Callable[[str, str, list[str]], str | None] = self._ask_item
         #: Вопрос о несохранённых изменениях: ``"save"``, ``"discard"`` или ``"cancel"``.
         self.ask_save_changes: Callable[[], str] = self._ask_save_changes
         #: Сообщение об ошибке: ``show_error(заголовок, текст)``.
@@ -965,6 +974,9 @@ class MainWindow(QMainWindow):
         self.act_export_png = self._act(
             "Экспорт PNG…", self.export_png_interactive,
             tip="Записать изображение корпуса в формате PNG (видимые слои)")
+        self.act_board_editor = self._act(
+            "Открыть редактор плат…", self.open_board_editor,
+            tip="Открыть плату .brd / .kicad_pcb в редакторе плат (отдельное окно)")
         self.act_clear_recent = self._act("Очистить список", self.clear_recent_files,
                                           tip="Очистить список недавних файлов")
         self.act_quit = self._act("Выход", self.close, shortcut="Ctrl+Q",
@@ -1008,6 +1020,22 @@ class MainWindow(QMainWindow):
         self.act_add_text = self._act("Добавить текст", self.add_text,
                                       tip="Добавить текст на F.SilkS в центр вида",
                                       icon=_tool_icon("text", fg))
+        self.act_draw_line = self._act(
+            "Рисовать линии", self.set_line_tool, shortcut="L", checkable=True,
+            tip="Щелчками ставить точки ломаной (Shift — по горизонтали/вертикали; правая "
+                "кнопка, двойной щелчок или Esc — закончить)",
+            icon=_tool_icon("line", fg), context=canvas_only)
+        self.canvas.addAction(self.act_draw_line)
+        self.act_copy = self._act("Копировать", self.copy_selected, shortcut="Ctrl+C",
+                                  tip="Копировать выделенный элемент", context=canvas_only)
+        self.act_paste = self._act("Вставить", self.paste, shortcut="Ctrl+V",
+                                   tip="Вставить скопированный элемент под курсор",
+                                   context=canvas_only)
+        self.act_duplicate = self._act("Дублировать", self.duplicate_selected,
+                                       shortcut="Ctrl+D",
+                                       tip="Копия выделенного элемента со сдвигом на шаг сетки",
+                                       context=canvas_only)
+        self.canvas.addActions([self.act_copy, self.act_paste, self.act_duplicate])
 
         # Корпус
         self.act_validate = self._act("Проверить", self.validate, shortcut="F7",
@@ -1081,15 +1109,19 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addActions([self.act_export_svg, self.act_export_png])
         m.addSeparator()
+        m.addAction(self.act_board_editor)
+        m.addSeparator()
         m.addAction(self.act_quit)
 
         m = self.menu_edit = mb.addMenu("&Правка")
         m.addActions([self.act_undo, self.act_redo])
         m.addSeparator()
+        m.addActions([self.act_copy, self.act_paste, self.act_duplicate])
+        m.addSeparator()
         m.addActions([self.act_delete, self.act_properties, self.act_batch])
         m.addSeparator()
-        m.addActions([self.act_add_pad, self.act_add_line, self.act_add_rect,
-                      self.act_add_circle, self.act_add_text])
+        m.addActions([self.act_draw_line, self.act_add_pad, self.act_add_line,
+                      self.act_add_rect, self.act_add_circle, self.act_add_text])
 
         m = self.menu_footprint = mb.addMenu("&Корпус")
         m.addActions([self.act_validate, self.act_generate])
@@ -1123,8 +1155,8 @@ class MainWindow(QMainWindow):
         groups = (
             (self.act_new, self.act_open, self.act_save),
             (self.act_undo, self.act_redo),
-            (self.act_add_pad, self.act_add_line, self.act_add_rect, self.act_add_circle,
-             self.act_add_text, self.act_delete),
+            (self.act_draw_line, self.act_add_pad, self.act_add_line, self.act_add_rect,
+             self.act_add_circle, self.act_add_text, self.act_delete),
             (self.act_validate, self.act_generate),
             (self.act_fit, self.act_zoom_in, self.act_zoom_out),
         )
@@ -1165,6 +1197,8 @@ class MainWindow(QMainWindow):
         c = self.canvas
         c.cursor_moved.connect(self._set_coords)
         c.grid_changed.connect(self._on_grid_changed)
+        c.line_drawn.connect(self.draw_line)
+        c.tool_changed.connect(self._on_tool_changed)
         c.viewport().installEventFilter(self)
         self.pad_table.installEventFilter(self)
         self.items_table.installEventFilter(self)
@@ -1205,6 +1239,10 @@ class MainWindow(QMainWindow):
 
     def _ask_text(self, title: str, label: str, text: str) -> str | None:
         value, ok = QInputDialog.getText(self, title, label, QLineEdit.EchoMode.Normal, text)
+        return value if ok else None
+
+    def _ask_item(self, title: str, label: str, items: list[str]) -> str | None:
+        value, ok = QInputDialog.getItem(self, title, label, items, 0, False)
         return value if ok else None
 
     def _ask_save_changes(self) -> str:
@@ -1299,7 +1337,11 @@ class MainWindow(QMainWindow):
             name = doc.display_name.replace("[*]", "[*][*]")
             self.setWindowTitle(f"{APP_NAME} — {name} [*]")
             self.setWindowModified(doc.is_modified)
-            if doc.path is None:
+            if doc.path is None and doc.legacy_source is not None:
+                lib, module = doc.legacy_source
+                self.file_label.setText(f"{lib.name} : {module}")
+                self.file_label.setToolTip(f"Модуль {module} старой библиотеки {lib}")
+            elif doc.path is None:
                 self.file_label.setText("не сохранён")
                 self.file_label.setToolTip("Корпус ещё не записан в файл")
             else:
@@ -1320,8 +1362,11 @@ class MainWindow(QMainWindow):
         for a in (self.act_save, self.act_save_as, self.act_export_svg, self.act_export_png,
                   self.act_add_pad, self.act_add_line, self.act_add_rect, self.act_add_circle,
                   self.act_add_text, self.act_validate, self.act_move, self.act_rotate,
-                  self.act_flip, self.act_footprint_properties):
+                  self.act_flip, self.act_footprint_properties, self.act_draw_line):
             a.setEnabled(has)
+        if not has and self.canvas.tool is not None:
+            self.canvas.set_tool(None)
+        self.act_paste.setEnabled(has and self._clipboard is not None)
         try:
             has_pads = fp is not None and bool(fp.pads)
         except Exception:  # noqa: BLE001
@@ -1330,6 +1375,8 @@ class MainWindow(QMainWindow):
         self.act_renumber.setEnabled(has_pads)
         sel = doc.selected
         self.act_delete.setEnabled(has and self._removable(sel))
+        self.act_copy.setEnabled(has and self._removable(sel))
+        self.act_duplicate.setEnabled(has and self._removable(sel))
         self.act_properties.setEnabled(has and isinstance(sel, (Pad, Graphic, Text, Model)))
 
     # --- сигналы документа ----------------------------------------------------------------------
@@ -1354,6 +1401,7 @@ class MainWindow(QMainWindow):
         p = _abs(path)
         self.add_recent_file(p)
         self._track_in_tree(p)
+        self._update_title()
         self._status(f"Сохранено: {p}")
 
     # --- дерево библиотек -----------------------------------------------------------------------
@@ -1430,14 +1478,21 @@ class MainWindow(QMainWindow):
     def open_file(self, path: str | PathLike[str], *, library: Library | None = None) -> bool:
         """Открыть файл корпуса в документе (при несохранённых изменениях — вопрос).
 
-        Ошибка чтения (синтаксис — «строка N, позиция M: …», нет файла, несколько корпусов
-        в ``.mod``) показывается :attr:`show_error`; открытый корпус при этом не меняется.
-        Файл добавляется в недавние и в дерево библиотек. ``False`` — ошибка или отмена."""
+        Ошибка чтения (синтаксис — «строка N, позиция M: …», нет файла, пустой ``.mod``)
+        показывается :attr:`show_error`; открытый корпус при этом не меняется. Из старой
+        библиотеки ``.mod`` с несколькими корпусами открывается выбранный
+        (:attr:`ask_item`). Файл добавляется в недавние и в дерево библиотек. ``False`` —
+        ошибка или отмена."""
         p = _abs(path)
         if library is None and p.suffix == FOOTPRINT_EXT:
             library = self.library_tree.library_for(p)
         try:
-            ok = self._doc.open(p, library=library)
+            try:
+                ok = self._doc.open(p, library=library)
+            except LegacyLibraryError as e:
+                if not e.count:  # пустая библиотека или нет модуля legacy
+                    raise
+                ok = self._open_from_legacy_library(p)
         except Exception as e:  # noqa: BLE001 — любая ошибка чтения показывается пользователю
             text = _error_text(e)
             self.show_error("Ошибка открытия файла", f"Не удалось открыть файл\n{p}\n\n{text}")
@@ -1451,11 +1506,41 @@ class MainWindow(QMainWindow):
         self._track_in_tree(p)
         self.canvas.setFocus()
         if self._doc.path is None:
-            self._status(f"Корпус прочитан из {p.name} (старый формат): сохраните его как "
-                         f".kicad_mod", 10000)
+            self._status(f"Корпус прочитан из {p.name} (старый формат): Ctrl+S записывает его "
+                         f"обратно в {p.name}", 10000)
         else:
             self._status(f"Открыт {p}")
         return True
+
+    def _open_from_legacy_library(self, path: Path) -> bool:
+        """Спросить (:attr:`ask_item`), какой корпус старой библиотеки ``path`` открыть, и
+        открыть его как новый несохранённый. ``False`` — отмена."""
+        fps = _legacy.read_library(path)
+        by_name = {fp.name: fp for fp in fps}
+        name = self.ask_item("Открыть корпус из библиотеки",
+                             f"Библиотека {path.name} содержит корпусов: {len(fps)}.\n"
+                             f"Выберите корпус:", list(by_name))
+        if name is None or name not in by_name:
+            return False
+        return self._doc.open_footprint(by_name[name], None, modified=False,
+                                        legacy_source=(path, name))
+
+    def open_board_editor(self, path: str | PathLike[str] | None = None) -> Any:
+        """Открыть плату в отдельном окне редактора плат (``path`` не задан — спросить файл);
+        вернуть окно :class:`~kicadfp.gui.board_window.BoardWindow` или ``None``."""
+        from .board_window import BOARD_FILTER, BoardWindow
+        if path is None:
+            path = self.ask_open_file("Открыть плату", BOARD_FILTER)
+            if not path:
+                return None
+        self._board_windows = [w for w in getattr(self, "_board_windows", []) if w.isVisible()]
+        win = BoardWindow()
+        win.show()
+        if not win.open_board(path):
+            win.close()
+            return None
+        self._board_windows.append(win)
+        return win
 
     def open_file_interactive(self) -> bool:
         """«Открыть файл…»: выбрать файл (:attr:`ask_open_file`) и открыть его."""
@@ -1574,14 +1659,17 @@ class MainWindow(QMainWindow):
         doc = self._doc
         if doc.fp is None:
             return False
-        if doc.path is None:
+        if doc.path is None and doc.legacy_source is None:
             return self.save_as_interactive()
+        target = doc.path if doc.path is not None else doc.legacy_source[0]
         try:
             doc.save()
         except Exception as e:  # noqa: BLE001 — ошибка записи показывается пользователю
             self.show_error("Ошибка записи",
-                            f"Не удалось записать файл\n{doc.path}\n\n{_error_text(e)}")
+                            f"Не удалось записать файл\n{target}\n\n{_error_text(e)}")
             return False
+        if doc.path is None:
+            self._status(f"Корпус {doc.fp.name} записан в библиотеку {target.name}")
         return True
 
     def save_as(self, path: str | PathLike[str]) -> bool:
@@ -1591,7 +1679,7 @@ class MainWindow(QMainWindow):
         if doc.fp is None:
             return False
         p = _abs(path)
-        if not p.name.lower().endswith(FOOTPRINT_EXT):
+        if not p.name.lower().endswith((FOOTPRINT_EXT, ".mod", ".emp")):
             p = p.with_name(p.name + FOOTPRINT_EXT)
         try:
             doc.save_as(p)
@@ -1889,6 +1977,97 @@ class MainWindow(QMainWindow):
         return self._add_new(lambda: Text.new(text, "user", x, y, "F.SilkS", size=1.0,
                                               thickness=0.15, profile=fp.profile),
                              "добавление текста")
+
+    # --- рисование линий --------------------------------------------------------------------------
+    def set_line_tool(self, on: bool = True) -> None:
+        """Включить/выключить инструмент «Рисовать линии» канвы (клавиша L)."""
+        on = bool(on) and self._doc.fp is not None
+        self.canvas.set_tool("line" if on else None)
+        self.act_draw_line.setChecked(on)
+        if on:
+            self.canvas.setFocus()
+            self._status("Рисование линий: щелчок — точка, Shift — горизонталь/вертикаль, "
+                         "правая кнопка или Esc — закончить", 10000)
+
+    def _on_tool_changed(self, tool: Any) -> None:
+        self.act_draw_line.setChecked(tool == "line")
+
+    def _line_style(self) -> tuple[str, float]:
+        """Слой и ширина новой линии: как у выделенной фигуры, иначе — как у последней
+        линии корпуса, иначе F.SilkS 0.12 мм."""
+        fp = self._doc.fp
+        sel = self._doc.selected
+        candidates = [sel] if isinstance(sel, Graphic) else []
+        if fp is not None:
+            candidates += [g for g in reversed(list(fp.graphics)) if isinstance(g, Line)]
+        for g in candidates:
+            try:
+                width = g.width
+                if g.layer and width:
+                    return str(g.layer), float(width)
+            except Exception:  # noqa: BLE001
+                continue
+        return "F.SilkS", 0.12
+
+    def draw_line(self, start: tuple[float, float], end: tuple[float, float]) -> Line | None:
+        """Добавить отрезок ``start``–``end`` (мм) слоем и шириной :meth:`_line_style`
+        (одним шагом отмены). Возвращает линию или ``None``."""
+        fp = self._doc.fp
+        if fp is None:
+            return None
+        layer, width = self._line_style()
+        return self._add_new(lambda: Line.new(tuple(start), tuple(end), layer, width,
+                                              profile=fp.profile), "рисование линии")
+
+    # --- копирование ------------------------------------------------------------------------------
+    def copy_selected(self) -> bool:
+        """«Копировать»: запомнить копию выделенного элемента (Reference/Value — нельзя)."""
+        sel = self._doc.selected
+        if self._doc.fp is None or not self._removable(sel):
+            self._status("Нечего копировать: выделите площадку, фигуру или текст")
+            return False
+        self._clipboard = sel.copy()
+        self._update_actions()
+        self._status(f"Скопировано: {describe_item(sel)}")
+        return True
+
+    def paste(self, at: tuple[float, float] | None = None) -> Any:
+        """«Вставить»: копия скопированного элемента опорной точкой в ``at`` (мм; по
+        умолчанию — под курсор, если он над канвой, иначе со сдвигом на шаг сетки). У
+        площадки — следующий свободный номер. Возвращает вставленный элемент или ``None``."""
+        if self._clipboard is None or self._doc.fp is None:
+            return None
+        if at is None and self.canvas.underMouse():
+            sp = self.canvas.map_to_scene(
+                QPointF(self.canvas.viewport().mapFromGlobal(QCursor.pos())))
+            at = self.canvas.snap_point(sp)
+        return self._paste_copy(self._clipboard, at, "вставка")
+
+    def duplicate_selected(self) -> Any:
+        """«Дублировать»: копия выделенного элемента со сдвигом на шаг сетки вправо-вниз."""
+        sel = self._doc.selected
+        if self._doc.fp is None or not self._removable(sel):
+            return None
+        return self._paste_copy(sel, None, "дублирование")
+
+    def _paste_copy(self, source: Any, at: tuple[float, float] | None, verb: str) -> Any:
+        fp = self._doc.fp
+        assert fp is not None
+        item = source.copy()
+        anchor = self.canvas._anchor_of(item)  # noqa: SLF001 — общая опорная точка
+        if anchor is None:
+            anchor = (0.0, 0.0)
+        if at is None:
+            step = self.canvas.grid if self.canvas.grid > 0 else 1.0
+            at = (anchor[0] + step, anchor[1] + step)
+        dx, dy = _geo.round_mm(at[0] - anchor[0]), _geo.round_mm(at[1] - anchor[1])
+        if isinstance(item, (Pad, Text)):
+            item.position = (_geo.round_mm(anchor[0] + dx), _geo.round_mm(anchor[1] + dy))
+        else:
+            item.move(dx, dy)
+        if isinstance(item, Pad) and item.type != "np_thru_hole":
+            item.number = _next_pad_number(fp)
+        return self._add_new(lambda: item, f"{verb} {describe_item(source)}")
 
     # --- корпус ---------------------------------------------------------------------------------
     def validate_dialog(self) -> ValidateDialog:
@@ -2226,9 +2405,14 @@ class MainWindow(QMainWindow):
         try:
             et = event.type()
             if et == QEvent.Type.MouseButtonDblClick and obj is self.canvas.viewport():
+                if self.canvas.tool is not None:  # двойной щелчок заканчивает ломаную
+                    self.canvas.finish_line()
+                    return True
                 if isinstance(event, QMouseEvent) and self._canvas_double_click(event):
                     return True
             elif et == QEvent.Type.ContextMenu and obj is self.canvas.viewport():
+                if self.canvas.tool is not None:  # правая кнопка — у инструмента
+                    return True
                 if isinstance(event, QContextMenuEvent):
                     self._show_canvas_menu(event)
                     return True

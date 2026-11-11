@@ -114,7 +114,7 @@ def test_open_legacy_single_module(doc, tmp_path):
     assert doc.open(mod)
     # старый формат: корпус как новый несохранённый — записывать только «Сохранить как»
     assert doc.fp.name == "dip14" and doc.path is None and doc.library is None
-    assert doc.is_modified and doc.save() is False
+    assert doc.legacy_source is not None and doc.legacy_source[1] == doc.fp.name
     out = tmp_path / "dip14.kicad_mod"
     assert doc.save_as(out) and not doc.is_modified
     assert kicadfp.load(out).name == "dip14"
