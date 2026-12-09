@@ -24,7 +24,13 @@ pip install ".[dev]"     # + тесты
 
 ### С нуля на чистой машине (macOS / Linux)
 
-Нужны Python ≥ 3.10 и git. Системный `python3` в macOS (3.9) не подходит.
+Одной командой (macOS / Linux: сама поставит Python 3.12 и PySide6 через uv, исходники — в `~/kicadfp`, ярлык `kicadfp.command` на рабочем столе):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/White656/kicadfp/main/install.sh | bash
+```
+
+Вручную — нужны Python ≥ 3.10 и git. Системный `python3` в macOS (3.9) не подходит.
 
 ```bash
 # macOS (Homebrew)
