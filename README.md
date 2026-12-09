@@ -22,6 +22,32 @@ pip install ".[gui]"     # + графический интерфейс (PySide6)
 pip install ".[dev]"     # + тесты
 ```
 
+### С нуля на чистой машине (macOS / Linux)
+
+Нужны Python ≥ 3.10 и git. Системный `python3` в macOS (3.9) не подходит.
+
+```bash
+# macOS (Homebrew)
+brew install python@3.12 git
+# Ubuntu / Debian: Python, venv и библиотеки, без которых не стартует Qt
+sudo apt install -y python3 python3-venv python3-pip git libxcb-cursor0 libegl1 libgl1 libxkbcommon-x11-0
+
+git clone https://github.com/Golden1556/kicadfp.git
+cd kicadfp
+python3 -m venv .venv            # на macOS: python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -U pip
+pip install ".[gui]"
+
+kicadfp gui                      # единое окно: корпуса и платы
+kicadfp board плата.brd          # сразу открыть плату
+kicadfp place плата.brd --rule nets --first-by size --first-at center \
+    --weights pads --workers 4 --edge 2 --spacing 2 --optimize local -o out.brd
+```
+
+Следующие запуски: `cd kicadfp && source .venv/bin/activate && kicadfp gui`.
+Проверка установки: `pip install ".[dev]" && python -m pytest -q`.
+
 ## Быстрый старт
 
 ```python

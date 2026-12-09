@@ -41,7 +41,7 @@ __all__ = [
     "RULES", "RuleInfo", "METRICS", "POWER_NET_PATTERNS", "NetInfo", "ConnMatrix",
     "connection_matrix", "Candidate", "StepRecord", "PlacementResult", "ConnPlacer",
     "conn_autoplace", "weighted_length", "ratsnest_length", "protocol_markdown", "protocol_csv",
-    "natural_key",
+    "natural_key", "FIRST_BY", "FIRST_AT", "pad_count_weights", "fp_area",
 ]
 
 BBox = tuple[float, float, float, float]
@@ -76,6 +76,14 @@ RULES: dict[str, RuleInfo] = {
 
 METRICS: dict[str, str] = {"euclid": "евклидово", "manhattan": "манхэттенское"}
 """Метрики расстояния между позициями."""
+
+FIRST_BY: dict[str, str] = {"connectivity": "по связности (max Σ_{j∈E} r_ij)",
+                            "size": "по размеру (max площадь габарита)"}
+"""Как выбрать первый элемент, если E₀ пусто и ``first_ref`` не задан."""
+
+FIRST_AT: dict[str, str] = {"center": "в центр монтажной области",
+                            "top-left": "в левый верхний угол монтажной области"}
+"""Куда ставить первый элемент."""
 
 POWER_NET_PATTERNS: tuple[str, ...] = ("GND*", "AGND*", "DGND*", "VCC*", "VDD*", "VSS*", "VEE*",
                                        "+*", "-*", "*/GND", "*/VCC")
@@ -181,6 +189,27 @@ def _check_lam(lam: object) -> int:
 def _net_matches(name: str, patterns: Iterable[str]) -> bool:
     low = name.lower()
     return any(low == p.lower() or fnmatch.fnmatchcase(low, p.lower()) for p in patterns)
+
+
+def fp_area(fp: BoardFootprint) -> float:
+    """Площадь габарита корпуса, мм²."""
+    b = fp_bbox(fp)
+    return (b[2] - b[0]) * (b[3] - b[1])
+
+
+def pad_count_weights(board: Board) -> dict[str, float]:
+    """Веса цепей ω_s = P_s / P_ср: P_s — число площадок цепи, P_ср — среднее P_s по цепям с
+    ненулевым числом площадок. Результат — для параметра ``weights``."""
+    count: dict[str, int] = {}
+    for fp in board.footprints:
+        for p in fp.pads:
+            if p.net > 0:
+                name = board.net_name(p.net) or p.net_name or f"#{p.net}"
+                count[name] = count.get(name, 0) + 1
+    if not count:
+        return {}
+    mean = sum(count.values()) / len(count)
+    return {name: c / mean for name, c in count.items()}
 
 
 def connection_matrix(board: Board, lam: int = 0, weights: Optional[Mapping[str, float]] = None,
@@ -368,6 +397,46 @@ def _restore_orient(fp: BoardFootprint, st: tuple) -> None:
         t.rot = r
 
 
+def _score_block(arg) -> list[tuple]:
+    """Оценить позиции сетки одного блока строк (вызывается и в дочерних процессах)."""
+    ctx, (gd, ky0, ky1, kx0, kx1) = arg
+    (eb, margin, spacing, grid, boxes, poly, links, net_coef, net_pts, pad_level, metric,
+     target, rot0) = ctx
+    gi, delta, off, center, pads = gd
+    tx, ty = target
+    out: list[tuple] = []
+    for ky in range(ky0, ky1 + 1):
+        y = ky * grid
+        for kx in range(kx0, kx1 + 1):
+            x = kx * grid
+            box = (x + off[0], y + off[1], x + off[2], y + off[3])
+            if box[0] < eb[0] + margin - 1e-9 or box[2] > eb[2] - margin + 1e-9 or \
+                    box[1] < eb[1] + margin - 1e-9 or box[3] > eb[3] - margin + 1e-9:
+                continue
+            if any(box[0] < q[2] + spacing and box[2] + spacing > q[0] and
+                   box[1] < q[3] + spacing and box[3] + spacing > q[1] for q in boxes):
+                continue
+            if poly is not None and not _inside_poly(box, poly):
+                continue
+            c = (x + center[0], y + center[1])
+            if pad_level:
+                cost = 0.0
+                for net, offs in pads.items():
+                    coef = net_coef.get(net)
+                    others = net_pts.get(net)
+                    if not coef or not others:
+                        continue
+                    mine = [(x + dx, y + dy) for dx, dy in offs]
+                    for pts in others.values():
+                        cost += coef * min(_distance(a, b, metric) for a in mine for b in pts)
+            else:
+                cost = sum(r * _distance(c, cj, metric) for cj, r in links)
+            dc = math.hypot(c[0] - tx, c[1] - ty)
+            out.append((round(cost, 9), round(dc, 9), gi, ky, kx,
+                        Candidate(x, y, delta, (rot0 + delta) % 360, c[0], c[1], cost)))
+    return out
+
+
 class ConnPlacer:
     """Последовательное размещение по связности с пошаговым выполнением.
 
@@ -382,7 +451,10 @@ class ConnPlacer:
     цепей вместо центров; ``rotations`` — допустимые повороты относительно исходной
     ориентации, градусы (``(0,)`` — без поворотов, ``(0, 90, 180, 270)``); ``top_n`` — сколько
     лучших кандидатов хранить в :attr:`StepRecord.top`; ``clear_first`` — перед первым шагом
-    вынести все размещаемые корпуса за контур.
+    вынести все размещаемые корпуса за контур; ``first_by`` — как выбрать первый элемент при
+    пустом E₀ (:data:`FIRST_BY`), ``first_at`` — куда его поставить (:data:`FIRST_AT`);
+    ``workers`` — число процессов для перебора позиций сетки (1 — без параллелизма; результат
+    от числа процессов не зависит).
 
     Корпуса, которым не нашлось места, выносятся за контур и попадают в :attr:`failed`."""
 
@@ -391,10 +463,17 @@ class ConnPlacer:
                  max_net_size: Optional[int] = None, fixed_refs: Iterable[str] = (),
                  first_ref: Optional[str] = None, grid: float = 1.27, spacing: float = 1.0,
                  edge_margin: float = 0.5, metric: str = "euclid", pad_level: bool = False,
-                 rotations: Sequence[float] = (0,), top_n: int = 10, clear_first: bool = True) -> None:
+                 rotations: Sequence[float] = (0,), top_n: int = 10, clear_first: bool = True,
+                 first_by: str = "connectivity", first_at: str = "center", workers: int = 1) -> None:
         if rule not in RULES:
             raise ValueError(f"неизвестное правило {rule!r}: допустимо {', '.join(RULES)}")
         _check_metric(metric)
+        if first_by not in FIRST_BY:
+            raise ValueError(f"first_by: допустимо {', '.join(FIRST_BY)}")
+        if first_at not in FIRST_AT:
+            raise ValueError(f"first_at: допустимо {', '.join(FIRST_AT)}")
+        if int(workers) < 1:
+            raise ValueError("workers должно быть ≥ 1")
         if not grid or grid <= 0:
             raise ValueError("шаг сетки должен быть > 0")
         rotations = tuple(dict.fromkeys(float(r) % 360 for r in (rotations or (0,))))
@@ -411,6 +490,10 @@ class ConnPlacer:
         self.rotations = rotations
         self.top_n = top_n
         self.clear_first = clear_first
+        self.first_by = first_by
+        self.first_at = first_at
+        self.workers = int(workers)
+        self._pool = None
         self.matrix = connection_matrix(board, lam, weights, ignore_nets, max_net_size)
         self.lam = self.matrix.lam
         self.params = {
@@ -418,6 +501,7 @@ class ConnPlacer:
             "ignore_nets": list(ignore_nets), "max_net_size": max_net_size, "grid": self.grid,
             "spacing": self.spacing, "edge_margin": self.edge_margin, "metric": metric,
             "pad_level": pad_level, "rotations": list(rotations), "first_ref": first_ref,
+            "first_by": first_by, "first_at": first_at, "workers": self.workers,
         }
         refs = self.matrix.refs
         self._fp = dict(zip(refs, board.footprints))
@@ -489,8 +573,13 @@ class ConnPlacer:
         if self.first_ref and not self.steps:
             return self.first_ref, "задан первым (first_ref)"
         if not self.placed:
+            where = FIRST_AT[self.first_at]
+            if self.first_by == "size":
+                ref = min(self.unplaced, key=lambda r: (-round(fp_area(self._fp[r]), 9),
+                                                        -round(m.total(r), 9), natural_key(r)))
+                return ref, f"E₀ пусто: наибольшая площадь габарита, ставится {where}"
             ref = min(self.unplaced, key=lambda r: (-round(m.total(r), 9), natural_key(r)))
-            return ref, "E₀ пусто: наибольшая Σ_{j∈E} r_ij, ставится в центр контура"
+            return ref, f"E₀ пусто: наибольшая Σ_{{j∈E}} r_ij, ставится {where}"
         ref = min(self.unplaced, key=lambda r: (-round(c[r], 9), -round(m.total(r), 9), natural_key(r)))
         best = round(c[ref], 9)
         ties = [r for r in self.unplaced if round(c[r], 9) == best]
@@ -508,6 +597,8 @@ class ConnPlacer:
             cs = [_center(self._fp[r]) for r in self.placed]
             return sum(c[0] for c in cs) / len(cs), sum(c[1] for c in cs) / len(cs)
         eb = self.eb
+        if self.first_at == "top-left":
+            return eb[0], eb[1]
         return (eb[0] + eb[2]) / 2, (eb[1] + eb[3]) / 2
 
     def _candidates(self, ref: str) -> list[Candidate]:
@@ -543,45 +634,46 @@ class ConnPlacer:
                 fp.rotate(d)
             geoms.append(_Geom(fp, d))
             _restore_orient(fp, st)
-        metric = self.metric
-        out: list[tuple] = []
+        ctx = (eb, margin, spacing, grid, boxes, poly, [(cj, r) for _, cj, r in links],
+               net_coef, net_pts, self.pad_level, self.metric, (tx, ty), st[0])
+        jobs = []
         for gi, g in enumerate(geoms):
             off = g.off
             kx0 = int(math.ceil((eb[0] + margin - off[0]) / grid - 1e-9))
             kx1 = int(math.floor((eb[2] - margin - off[2]) / grid + 1e-9))
             ky0 = int(math.ceil((eb[1] + margin - off[1]) / grid - 1e-9))
             ky1 = int(math.floor((eb[3] - margin - off[3]) / grid + 1e-9))
-            for ky in range(ky0, ky1 + 1):
-                y = ky * grid
-                for kx in range(kx0, kx1 + 1):
-                    x = kx * grid
-                    box = (x + off[0], y + off[1], x + off[2], y + off[3])
-                    if box[0] < eb[0] + margin - 1e-9 or box[2] > eb[2] - margin + 1e-9 or \
-                            box[1] < eb[1] + margin - 1e-9 or box[3] > eb[3] - margin + 1e-9:
-                        continue
-                    if any(box[0] < q[2] + spacing and box[2] + spacing > q[0] and
-                           box[1] < q[3] + spacing and box[3] + spacing > q[1] for q in boxes):
-                        continue
-                    if poly is not None and not _inside_poly(box, poly):
-                        continue
-                    c = (x + g.center[0], y + g.center[1])
-                    if self.pad_level:
-                        cost = 0.0
-                        for net, offs in g.pads.items():
-                            coef = net_coef.get(net)
-                            others = net_pts.get(net)
-                            if not coef or not others:
-                                continue
-                            mine = [(x + dx, y + dy) for dx, dy in offs]
-                            for pts in others.values():
-                                cost += coef * min(_distance(a, b, metric) for a in mine for b in pts)
-                    else:
-                        cost = sum(r * _distance(c, cj, metric) for _, cj, r in links)
-                    dc = math.hypot(c[0] - tx, c[1] - ty)
-                    out.append((round(cost, 9), round(dc, 9), gi, ky, kx,
-                                Candidate(x, y, g.delta, (st[0] + g.delta) % 360, c[0], c[1], cost)))
+            gd = (gi, g.delta, off, g.center, g.pads)
+            if self.workers > 1 and ky1 >= ky0:
+                n = ky1 - ky0 + 1
+                k = min(self.workers, n)
+                bounds = [ky0 + n * t // k for t in range(k + 1)]
+                jobs += [(gd, bounds[t], bounds[t + 1] - 1, kx0, kx1) for t in range(k)
+                         if bounds[t + 1] > bounds[t]]
+            else:
+                jobs.append((gd, ky0, ky1, kx0, kx1))
+        out: list[tuple] = []
+        if self.workers > 1 and len(jobs) > 1:
+            pool = self._get_pool()
+            for part in pool.map(_score_block, [(ctx, j) for j in jobs]):
+                out += part
+        else:
+            for j in jobs:
+                out += _score_block((ctx, j))
         out.sort(key=lambda t: t[:5])
         return [t[5] for t in out]
+
+    def _get_pool(self):
+        if self._pool is None:
+            from concurrent.futures import ProcessPoolExecutor
+            self._pool = ProcessPoolExecutor(max_workers=self.workers)
+        return self._pool
+
+    def close(self) -> None:
+        """Остановить процессы перебора позиций (``workers > 1``)."""
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
 
     # -- шаг -----------------------------------------------------------------
     def _clear(self) -> None:
@@ -627,8 +719,11 @@ class ConnPlacer:
     def run(self) -> list[StepRecord]:
         """Выполнить оставшиеся шаги; вернуть их записи."""
         out = []
-        while not self.done:
-            out.append(self.step())
+        try:
+            while not self.done:
+                out.append(self.step())
+        finally:
+            self.close()
         return out
 
     def total_length(self) -> float:

@@ -533,6 +533,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="разрешить повороты на 90, 180, 270°")
     sp.add_argument("--fixed", metavar="REF,…", help="не сдвигать эти корпуса (через запятую)")
     sp.add_argument("--first", metavar="REF", help="разместить этот корпус первым")
+    sp.add_argument("--first-by", choices=("connectivity", "size"), default="connectivity",
+                    help="какой корпус ставить первым без --first: connectivity — с наибольшей "
+                         "связностью (по умолчанию), size — с наибольшим габаритом")
+    sp.add_argument("--first-at", choices=("center", "top-left"), default="center",
+                    help="куда ставить первый корпус: center (по умолчанию) или top-left — "
+                         "левый верхний угол монтажной области")
+    sp.add_argument("--weights", choices=("1", "pads"), default="1",
+                    help="веса цепей ω_s: 1 (по умолчанию) или pads — P_s / P_ср по числу "
+                         "площадок цепи")
+    sp.add_argument("--workers", type=int, default=1, metavar="N",
+                    help="число процессов для перебора позиций сетки (по умолчанию 1)")
     sp.add_argument("--ignore-nets", metavar="ИМЕНА",
                     help="не учитывать цепи (через запятую, шаблоны GND*; power — цепи питания)")
     sp.add_argument("--max-net-size", type=int, metavar="N",
@@ -2344,7 +2355,9 @@ def _cmd_place(ns: argparse.Namespace, extras: list[str]) -> int:
         board, rule=ns.rule, lam=ns.lam, grid=ns.grid, spacing=ns.spacing,
         edge_margin=ns.edge_margin, metric=ns.metric, pad_level=ns.pad_level,
         rotations=(0, 90, 180, 270) if ns.rotations else (0,), fixed_refs=split(ns.fixed),
-        first_ref=ns.first or None, ignore_nets=ignore, max_net_size=ns.max_net_size)
+        first_ref=ns.first or None, ignore_nets=ignore, max_net_size=ns.max_net_size,
+        first_by=ns.first_by, first_at=ns.first_at, workers=ns.workers,
+        weights=_cp.pad_count_weights(board) if ns.weights == "pads" else None)
     info = _cp.RULES[ns.rule]
     _out(f"правило: {info.name} ({info.formula}), λ = {result.params['lam']}")
     for s in result.steps:

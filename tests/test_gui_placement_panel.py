@@ -250,3 +250,18 @@ def test_optimize_one_undo(win, panel):
         assert board_poses(win.board) == before
     else:
         assert len(win.document._undo) == n_undo
+
+
+def test_lab5_controls(panel):
+    from kicadfp.board import conn_placement as cp
+    panel.first_by_combo.setCurrentIndex(1)
+    panel.first_at_combo.setCurrentIndex(1)
+    panel.workers_spin.setValue(1)
+    o = panel.options()
+    assert (o["first_by"], o["first_at"], o["workers"]) == ("size", "top-left", 1)
+    panel.set_pad_count_weights()
+    expected = {k: v for k, v in cp.pad_count_weights(panel.doc.board).items()
+                if round(v, 4) != 1.0}
+    got = panel.options()["weights"]
+    assert set(got) <= set(cp.pad_count_weights(panel.doc.board))
+    assert len(got) >= len(expected) - 1

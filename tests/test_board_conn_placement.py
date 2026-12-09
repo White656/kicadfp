@@ -435,3 +435,62 @@ def test_cli_place_failed_exit_code(tmp_path, capsys):
     assert cli.main(["place", str(src), "--spacing", "40", "--ignore-nets", "power",
                      "--max-net-size", "3"]) == 1
     assert "не поместились" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# ЛР5: выбор и место первого элемента, веса по числу площадок, процессы
+# ---------------------------------------------------------------------------
+
+def test_first_by_size_picks_largest_bbox():
+    b = make_board(locked=())
+    big = next(f for f in b.footprints if f.ref == "G")
+    big.pads[0].sx = big.pads[0].sy = 9.0
+    pl = cp.ConnPlacer(b, rule="nets", first_by="size")
+    assert pl.step().ref == "G"
+    b2 = make_board(locked=())
+    assert cp.ConnPlacer(b2, rule="nets", first_by="connectivity").step().ref != "G"
+
+
+def test_first_at_top_left_vs_center():
+    b = make_board(locked=())
+    rec = cp.ConnPlacer(b, rule="nets", first_at="top-left", edge_margin=2).step()
+    fp = next(f for f in b.footprints if f.ref == rec.ref)
+    box = m.fp_bbox(fp)
+    assert box[0] < 2 + 1.27 + 1 and box[1] < 2 + 1.27 + 1
+    b2 = make_board(locked=())
+    rec2 = cp.ConnPlacer(b2, rule="nets", first_at="center").step()
+    c = rec2.top[0]
+    assert abs(c.cx - 30) < 2 and abs(c.cy - 20) < 2
+
+
+def test_bad_first_options():
+    with pytest.raises(ValueError):
+        cp.ConnPlacer(make_board(), first_by="x")
+    with pytest.raises(ValueError):
+        cp.ConnPlacer(make_board(), first_at="x")
+    with pytest.raises(ValueError):
+        cp.ConnPlacer(make_board(), workers=0)
+
+
+def test_pad_count_weights_mean_is_one():
+    b = load_brd()
+    w = cp.pad_count_weights(b)
+    assert w and abs(sum(w.values()) / len(w) - 1.0) < 1e-9
+
+
+@pytest.mark.parametrize("rule", ["kurtzberg", "nets"])
+def test_workers_same_result(rule):
+    res = []
+    for workers in (1, 3):
+        b = kb.load(V4)
+        r = cp.conn_autoplace(b, rule=rule, workers=workers, first_by="size", first_at="top-left",
+                              edge_margin=2, spacing=2)
+        res.append(([(f.ref, f.x, f.y) for f in b.footprints], round(r.total_length, 6)))
+    assert res[0] == res[1]
+
+
+def test_cli_place_new_flags(tmp_path, capsys):
+    rc = cli.main(["place", str(V4), "--rule", "nets", "--first-by", "size", "--first-at",
+                   "top-left", "--weights", "pads", "--workers", "2"])
+    assert rc in (0, 1)
+    assert "Σ r_ij·d_ij" in capsys.readouterr().out

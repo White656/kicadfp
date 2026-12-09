@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import glob
+import os
 import time
 from collections.abc import Callable
 from os import PathLike
@@ -203,6 +204,28 @@ class PlacementPanel(QWidget):
             row.addWidget(w)
         row.addStretch(1)
         form.addRow(row)
+
+        row = QHBoxLayout()
+        self.first_by_combo = QComboBox()
+        self.first_by_combo.addItem("по связности", "connectivity")
+        self.first_by_combo.addItem("по размеру", "size")
+        self.first_by_combo.setToolTip("Какой корпус ставится первым, если E₀ пусто и первый "
+                                       "элемент не выбран: с наибольшей связностью или габаритом")
+        self.first_at_combo = QComboBox()
+        self.first_at_combo.addItem("в центр", "center")
+        self.first_at_combo.addItem("в левый верхний угол", "top-left")
+        self.first_at_combo.setToolTip("Куда ставить первый корпус")
+        self.workers_spin = QSpinBox()
+        self.workers_spin.setRange(1, max(1, os.cpu_count() or 1))
+        self.workers_spin.setToolTip("Число процессов для перебора позиций сетки (результат не "
+                                     "зависит от числа процессов)")
+        row.addWidget(QLabel("Первый"))
+        row.addWidget(self.first_by_combo, 1)
+        row.addWidget(self.first_at_combo, 1)
+        row.addSpacing(8)
+        row.addWidget(QLabel("Процессы"))
+        row.addWidget(self.workers_spin)
+        form.addRow(row)
         lay.addLayout(form)
 
         # А / Б / С — крупно
@@ -255,8 +278,11 @@ class PlacementPanel(QWidget):
         self.power_button = QPushButton("Исключить питание")
         self.power_button.setToolTip("Снять флажки у цепей питания: " + ", ".join(cp.POWER_NET_PATTERNS))
         self.all_nets_button = QPushButton("Все цепи")
+        self.pads_weight_button = QPushButton("ω = Pₛ/Pср")
+        self.pads_weight_button.setToolTip("Веса цепей по числу площадок: ω_s = P_s / P_ср")
         row.addWidget(self.power_button)
         row.addWidget(self.all_nets_button)
+        row.addWidget(self.pads_weight_button)
         row.addStretch(1)
         nl.addLayout(row)
 
@@ -369,7 +395,8 @@ class PlacementPanel(QWidget):
         self._param_widgets: list[QWidget] = [
             self.rule_combo, self.lam_spin, self.grid_spin, self.edge_spin, self.spacing_spin,
             self.metric_combo, self.rot_check, self.pad_check, self.nets_table, self.power_button,
-            self.all_nets_button, self.fp_table, self.first_combo]
+            self.all_nets_button, self.fp_table, self.first_combo, self.first_by_combo,
+            self.first_at_combo, self.workers_spin, self.pads_weight_button]
 
         self.rule_combo.currentIndexChanged.connect(lambda _i: self._params_changed())
         self.lam_spin.valueChanged.connect(lambda _v: self._params_changed())
@@ -378,6 +405,9 @@ class PlacementPanel(QWidget):
         self.heat_check.toggled.connect(lambda _on: self._update_overlay())
         self.power_button.clicked.connect(lambda _c=False: self.exclude_power())
         self.all_nets_button.clicked.connect(lambda _c=False: self.include_all_nets())
+        self.pads_weight_button.clicked.connect(lambda _c=False: self.set_pad_count_weights())
+        self.first_by_combo.currentIndexChanged.connect(lambda _i: self._params_changed())
+        self.first_at_combo.currentIndexChanged.connect(lambda _i: self._params_changed())
         self.step_button.clicked.connect(lambda _c=False: self.step())
         self.run_button.clicked.connect(lambda _c=False: self.run_all())
         self.reset_button.clicked.connect(lambda _c=False: self.reset())
@@ -402,6 +432,20 @@ class PlacementPanel(QWidget):
             if w != 1.0:
                 out[name] = max(0.0, w)
         return out
+
+    def set_pad_count_weights(self) -> None:
+        """Заполнить ω цепей по числу площадок: ω_s = P_s / P_ср."""
+        board = self.doc.board
+        if board is None:
+            return
+        w = cp.pad_count_weights(board)
+        t = self.nets_table
+        t.blockSignals(True)
+        for r in range(t.rowCount()):
+            name = t.item(r, 1).text()
+            t.item(r, 3).setText(f"{w.get(name, 1.0):.4g}")
+        t.blockSignals(False)
+        self._params_changed()
 
     def ignored_nets(self) -> list[str]:
         """Имена цепей со снятым флажком «учитывать»."""
@@ -452,6 +496,9 @@ class PlacementPanel(QWidget):
             "pad_level": self.pad_check.isChecked(),
             "rotations": (0, 90, 180, 270) if self.rot_check.isChecked() else (0,),
             "first_ref": self.first_combo.currentData() or None,
+            "first_by": self.first_by_combo.currentData(),
+            "first_at": self.first_at_combo.currentData(),
+            "workers": self.workers_spin.value(),
         }
 
     def opt_params(self) -> dict[str, Any]:
