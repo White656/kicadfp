@@ -47,7 +47,8 @@ if [ "$(uname)" = "Darwin" ] && [ -d "$HOME/Desktop" ]; then
   L="$HOME/Desktop/kicadfp.command"
   printf '#!/bin/bash\nexec "%s" gui "$@"\n' "$DIR/.venv/bin/kicadfp" > "$L"
   chmod +x "$L"
-  say "ярлык на рабочем столе: kicadfp.command (двойной щелчок)"
+  ln -sfn "$DIR/examples/boards" "$HOME/Desktop/kicadfp-платы"
+  say "ярлык на рабочем столе: kicadfp.command (двойной щелчок), платы — папка kicadfp-платы"
 fi
 
 if [ "$(uname)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
