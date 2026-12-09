@@ -36,7 +36,7 @@ kicadfp = "kicadfp.cli:main"
 kicadfp-gui = "kicadfp.gui:main"
 
 [project.urls]
-Homepage = "https://github.com/kicadfp/kicadfp"
+Homepage = "https://github.com/White656/kicadfp"
 
 [tool.setuptools]
 packages = ["kicadfp", "kicadfp.generators", "kicadfp.gui", "kicadfp.board"]

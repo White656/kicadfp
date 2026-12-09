@@ -32,7 +32,7 @@ brew install python@3.12 git
 # Ubuntu / Debian: Python, venv и библиотеки, без которых не стартует Qt
 sudo apt install -y python3 python3-venv python3-pip git libxcb-cursor0 libegl1 libgl1 libxkbcommon-x11-0
 
-git clone https://github.com/Golden1556/kicadfp.git
+git clone https://github.com/White656/kicadfp.git
 cd kicadfp
 python3 -m venv .venv            # на macOS: python3.12 -m venv .venv
 source .venv/bin/activate
