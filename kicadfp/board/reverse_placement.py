@@ -169,6 +169,74 @@ def _lattice(eb: BBox, poly, margin: float, size: tuple[float, float],
     return out
 
 
+def _axis_sums(vals: list[float]) -> dict[float, float]:
+    """Для каждого значения v из ``vals`` — Σ_k |v − vals_k| (префиксные суммы, O(n log n))."""
+    s = sorted(vals)
+    pre = [0.0]
+    for v in s:
+        pre.append(pre[-1] + v)
+    out: dict[float, float] = {}
+    import bisect
+    total, n = pre[-1], len(s)
+    for v in set(vals):
+        k = bisect.bisect_left(s, v)
+        out[v] = v * k - pre[k] + (total - pre[k]) - v * (n - k)
+    return out
+
+
+def _pack_by_d(eb: BBox, poly, margin: float, grid: float, boxes: list[BBox], c: list[float],
+               obstacles: list[BBox], spacing: float, metric: str
+               ) -> tuple[list[Point], list[float], list[int]]:
+    """Обратное размещение корпусов разного размера. Позиции — узлы сетки ``grid`` в
+    монтажной области; d_j = Σ_k d(p_j, p_k) по всем узлам (для евклидовой метрики узлы
+    упорядочиваются по манхэттенской сумме — порядок «центр → края» тот же, а считать её
+    можно за O(n log n)). Элементы по убыванию c_i (ничья — меньший номер) ставятся центром
+    габарита в свободный узел с наименьшим d_j, где габарит внутри области и не ближе
+    ``spacing`` к уже поставленным и неподвижным. Возвращает (позиции элементов, их d_j,
+    pos) — pos[i] = номер позиции элемента i в возвращённом списке."""
+    x0 = math.ceil((eb[0] + margin) / grid - _EPS) * grid
+    y0 = math.ceil((eb[1] + margin) / grid - _EPS) * grid
+    nx = int(math.floor((eb[2] - margin - x0) / grid + _EPS)) + 1
+    ny = int(math.floor((eb[3] - margin - y0) / grid + _EPS)) + 1
+    xs = [round(x0 + k * grid, 9) for k in range(max(nx, 0))]
+    ys = [round(y0 + k * grid, 9) for k in range(max(ny, 0))]
+    if not xs or not ys:
+        raise ValueError("недостаточно позиций: монтажная область пуста; уменьшите А")
+    sx = _axis_sums(xs)
+    sy = _axis_sums(ys)
+    nodes = sorted(((sx[x] * len(ys) + sy[y] * len(xs), y, x) for y in ys for x in xs))
+    a = margin - 1e-6
+    s = spacing - _EPS
+    placed: list[BBox] = list(obstacles)
+    order = sorted(range(len(c)), key=lambda i: (-round(c[i], 9), i))
+    slots: list[Point] = []
+    ds: list[float] = []
+    pos = [0] * len(c)
+    for i in order:
+        b = boxes[i]
+        hw, hh = (b[2] - b[0]) / 2, (b[3] - b[1]) / 2
+        for d, y, x in nodes:
+            box = (x - hw, y - hh, x + hw, y + hh)
+            if box[0] < eb[0] + a or box[2] > eb[2] - a or box[1] < eb[1] + a \
+                    or box[3] > eb[3] - a:
+                continue
+            if poly is not None and not _inside_poly(
+                    (box[0] - a, box[1] - a, box[2] + a, box[3] + a), poly):
+                continue
+            if any(box[0] < q[2] + s and box[2] + s > q[0] and box[1] < q[3] + s
+                   and box[3] + s > q[1] for q in placed):
+                continue
+            placed.append(box)
+            pos[i] = len(slots)
+            slots.append((x, y))
+            ds.append(d * grid / grid)
+            break
+        else:
+            raise ValueError(f"недостаточно позиций: не поместилось корпусов — "
+                             f"{len(c) - len(slots)}; уменьшите А/Б или увеличьте плату")
+    return slots, ds, pos
+
+
 # ---------------------------------------------------------------------------
 # Размещение
 # ---------------------------------------------------------------------------
@@ -231,15 +299,21 @@ def reverse_place(board: Board, matrix: Optional[ConnMatrix] = None, *, grid: fl
         slots = _lattice(eb, outline_polygon(board), edge_margin + slack, (max_w, max_h),
                          (cw, ch), grid, obstacles, spacing + slack)
     m = len(slots)
-    if m < len(movable):
-        raise ValueError(f"недостаточно позиций: m={m}, корпусов={len(movable)}; "
-                         f"уменьшите А/Б или увеличьте плату")
-
-    # 3.4.2: d_j по всем m позициям
-    d_all = [sum(_distance(p, q, metric) for q in slots) for p in slots]
-
     c_mov = [c_all[i] for i in movable]
-    pos = reverse_assign(c_mov, d_all)
+    packed = False
+    if m < len(movable):
+        # корпуса разного размера: решётка под наибольший габарит не вмещает все корпуса.
+        # Позиции — узлы сетки С; d_j (3.4.2) — по всем узлам; элементы по убыванию c_i
+        # ставятся в свободный узел с наименьшим d_j, где габарит помещается с зазором Б.
+        slots, d_all, pos = _pack_by_d(eb, outline_polygon(board), edge_margin + slack, grid,
+                                       [boxes[i] for i in movable], c_mov, obstacles,
+                                       spacing + slack, metric)
+        m = len(slots)
+        packed = True
+    else:
+        # 3.4.2: d_j по всем m позициям
+        d_all = [sum(_distance(p, q, metric) for q in slots) for p in slots]
+        pos = reverse_assign(c_mov, d_all)
 
     snap = board.snap_value
     for k, i in enumerate(movable):
@@ -259,7 +333,8 @@ def reverse_place(board: Board, matrix: Optional[ConnMatrix] = None, *, grid: fl
     pairs = sum(1 for i in range(n) for j in range(i + 1, n) if matrix.r[i][j] > 0)
     params = {"grid": grid, "spacing": spacing, "edge_margin": edge_margin, "metric": metric,
               "fixed_refs": sorted(fixed_set), "lam": matrix.lam,
-              "ignored_nets": list(matrix.ignored), "cell": (cw, ch), "max_size": (max_w, max_h)}
+              "ignored_nets": list(matrix.ignored), "cell": (cw, ch), "max_size": (max_w, max_h),
+              "packed": packed}
     return ReverseResult(f0, f1, (f0 - f1) / f0 * 100 if f0 > _EPS else 0.0, rnl0, rn1,
                          time.perf_counter() - t0, m, [refs[i] for i in movable],
                          [refs[i] for i in fixed], rows, pairs, len(rn0), params,

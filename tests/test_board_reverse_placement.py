@@ -287,13 +287,14 @@ V5_BIG = ["DD1", "DD2", "DD3", "DD4", "DD5", "X1", "VD2-VD5"]
 @pytest.mark.skipif(not V5.is_file(), reason="нет examples/boards/вариант5.brd")
 def test_real_board_variant5():
     # все 26 корпусов в одинаковые ячейки по габариту DD (16,8×31,8 мм) не помещаются:
-    # понятная ошибка, плата не тронута
+    # корпуса ставятся в узлы сетки по d_j — все на плате, без наложений
     b = kb.load(V5)
     before = _pos(b)
     mat = cp.connection_matrix(b, weights=cp.pad_count_weights(b))
-    with pytest.raises(ValueError, match=r"недостаточно позиций: m=12, корпусов=26"):
-        rp.reverse_place(b, mat, spacing=2.0, edge_margin=2.0)
-    assert _pos(b) == before
+    res0 = rp.reverse_place(b, mat, spacing=2.0, edge_margin=2.0)
+    assert res0.params["packed"] and len(res0.placed) == 26
+    _check_real(b, res0, 2.0, 2.0, weights=True)
+    b = kb.load(V5)
     # крупные корпуса закреплены — остальные расставляются вокруг них
     res = rp.reverse_place(b, mat, spacing=0.5, edge_margin=0.5, fixed_refs=V5_BIG)
     assert set(res.fixed) == set(V5_BIG) and len(res.placed) == 19
