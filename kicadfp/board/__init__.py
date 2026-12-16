@@ -11,6 +11,7 @@
     move_all_outside(board) / autoplace(board, grid=1.25, spacing=1.0) -> list[BoardFootprint]
     connection_matrix(board, lam=0, ...) -> ConnMatrix       ConnPlacer(board, rule=...).step()/run()
     conn_autoplace(board, rule='relative', ...) -> PlacementResult   (размещение по связности)
+    reverse_place(board, matrix=None, ...) -> ReverseResult   reverse_assign(c, d)   (обратное, 3.4)
     add_edge_line / add_outline_rect / remove_edge     (контур Edge.Cuts)
 
 Модель — dataclass'ы :mod:`kicadfp.board.model` (``Board.copy()`` — копия для отмены действий).
@@ -25,4 +26,5 @@ from .gerber import export_gerbers, gerber_layer, excellon_drill  # noqa: F401
 from .placement import move_all_outside, autoplace  # noqa: F401
 from .conn_placement import (RULES, ConnMatrix, ConnPlacer, PlacementResult, StepRecord,  # noqa: F401
                              connection_matrix, conn_autoplace, protocol_csv, protocol_markdown)
+from .reverse_placement import ReverseResult, ReverseRow, reverse_assign, reverse_place  # noqa: F401
 from .outline import add_edge_line, add_outline_rect, remove_edge  # noqa: F401

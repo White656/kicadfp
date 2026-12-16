@@ -3,21 +3,30 @@
 
 Параметры: правило выбора элемента (формулы 3.3.1, 3.3.3–3.3.6), λ (целое ≥ −1), таблица
 цепей (имя, ρ, ω, флажок «учитывать»; кнопка «Исключить питание»), сетка, метрика,
-повороты, «по площадкам». Кнопки «Шаг», «До конца», «Сброс», «Протокол…» (.md или .csv).
+повороты, «по площадкам», «Параллельный режим» (перебор позиций сетки в ``workers``
+процессах; снят — один процесс). Кнопки «Шаг», «До конца», «Сброс», «Протокол…» (.md или
+.csv) и «Сравнить 1 и N процессов» (полное размещение на двух копиях платы в одном и в N
+процессах: время, ускорение, совпадение результата; документ и сессия не меняются).
 Вкладки: «Матрица R» (refs × refs, ненулевые подсвечены), «Шаги» (журнал), «c_i»
 (характеристики последнего шага, выбранный элемент выделен), «Сравнение» (методы
-улучшения), «Матрица ΔF» (−ΔF первой итерации pairs-matrix).
+улучшения), «Матрица ΔF» (−ΔF первой итерации pairs-matrix), «Обратное (3.4)» (c_i,
+позиция, d_j и координаты метода обратного размещения), «Процессы» (сравнение 1 и N
+процессов).
 
 Параметры А (отступ от контура, ``edge_margin``), Б (зазор между корпусами, ``spacing``),
 С (шаг сетки, ``grid``) общие для размещения и оптимизации. Вкладка «Корпуса (E₀)»: флажок
 «Закреплён» = ``fp.locked`` (через отмену документа, синхронно с «Заблокировать» окна);
 закреплённые корпуса образуют начальное множество E₀; «Первый элемент» — ``first_ref``.
 
+Блок «Метод обратного размещения (3.4)» (:mod:`kicadfp.board.reverse_placement`): все
+подвижные корпуса ставятся сразу — элементы по убыванию связности c_i (3.4.1) занимают
+позиции по возрастанию суммарного расстояния d_j (3.4.2), то есть самые связанные — в центр.
 Блок «Улучшение размещения» (:mod:`kicadfp.board.conn_optimize`): локальные сдвиги, парные
 перестановки (классические и через матрицу), «Сравнить все» (лучший результат применяется).
-Каждое действие — одна операция отмены; оптимизация завершает сессию размещения (её
-протокол сохраняется). Блок «Результат»: время, F до → после, длина резинок, число связей
-и шагов/перестановок. «Протокол…» включает размещение и оптимизацию.
+Каждое действие — одна операция отмены; обратное размещение и оптимизация завершают сессию
+размещения (её протокол сохраняется). Блок «Результат»: время, F до → после, длина резинок,
+число связей и шагов/перестановок/позиций. «Протокол…» включает размещение, обратное
+размещение и оптимизацию.
 
 Сессия начинается с первого шага: исходная расстановка запоминается, алгоритм
 (:class:`~kicadfp.board.conn_placement.ConnPlacer`) работает на рабочей копии платы, а
@@ -44,35 +53,59 @@ import glob
 import os
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
-                               QHeaderView, QLabel, QMessageBox, QPushButton, QScrollArea,
-                               QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+                               QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
+                               QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from .. import board as kb
 from ..board import conn_optimize as co
 from ..board import conn_placement as cp
+from ..board import reverse_placement as rp
 from .board_canvas import BoardCanvas, PlacementOverlay
 from .board_document import BoardDocument
 
-__all__ = ["PlacementPanel", "PROTOCOL_FILTER", "board_poses"]
+__all__ = ["PlacementPanel", "PROTOCOL_FILTER", "ProcessCompare", "board_poses", "default_workers"]
 
 PROTOCOL_FILTER = "Протокол Markdown (*.md);;Таблица CSV (*.csv)"
 _HL = QColor(255, 165, 58, 90)          # ненулевые r_ij
 _SEL = QColor(255, 165, 58, 150)        # выбранный элемент
 _FAIL = QColor(216, 58, 58, 90)
+_REVERSE_NAME = "Обратное размещение (3.4)"
 _METHOD_NAMES = {"local": "Локальная оптимизация (сдвиг на шаг сетки)",
                  "pairs-classic": "Парные перестановки — классические (Селютин)",
                  "pairs-matrix": "Парные перестановки — через матрицу"}
 
 Pose = tuple
+
+
+def default_workers() -> int:
+    """Число процессов по умолчанию: min(4, число ядер)."""
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+@dataclass
+class ProcessCompare:
+    """Итог «Сравнить 1 и N процессов»: время полного размещения в одном и в ``workers``
+    процессах и совпадение итоговых координат корпусов."""
+
+    workers: int
+    t1: float
+    tn: float
+    same: bool
+
+    @property
+    def speedup(self) -> float:
+        """Ускорение t₁ / t_N."""
+        return self.t1 / self.tn if self.tn > 1e-12 else float("inf")
 
 
 def board_poses(board: kb.Board) -> tuple[Pose, ...]:
@@ -140,12 +173,16 @@ class PlacementPanel(QWidget):
         self._status = ""
         self._place_elapsed = 0.0
         #: Результаты оптимизаций в порядке выполнения (для протокола).
-        self._opt_results: list[co.OptimizeResult] = []
+        self._opt_results: list[co.OptimizeResult | rp.ReverseResult] = []
         #: Последнее «Сравнить все».
         self._compare: list[co.OptimizeResult] = []
         #: Протокол размещения, сохранённый перед оптимизацией (сессия при этом завершается).
         self._place_md = ""
         self._last_result: co.OptimizeResult | None = None
+        #: Последнее обратное размещение (3.4); все — в :attr:`_opt_results` по порядку.
+        self._reverse: rp.ReverseResult | None = None
+        #: Последнее «Сравнить 1 и N процессов».
+        self._proc_compare: ProcessCompare | None = None
 
         self._build()
         self.doc.changed.connect(self._on_doc_changed)
@@ -217,14 +254,24 @@ class PlacementPanel(QWidget):
         self.first_at_combo.setToolTip("Куда ставить первый корпус")
         self.workers_spin = QSpinBox()
         self.workers_spin.setRange(1, max(1, os.cpu_count() or 1))
+        self.workers_spin.setValue(default_workers())
         self.workers_spin.setToolTip("Число процессов для перебора позиций сетки (результат не "
                                      "зависит от числа процессов)")
+        self.parallel_check = QCheckBox("Параллельный режим")
+        self.parallel_check.setChecked(True)
+        self.parallel_check.setToolTip("Перебор позиций сетки в нескольких процессах; на результат "
+                                       "не влияет. Снят — один процесс")
+        self.parallel_check.toggled.connect(lambda _on: self._update_workers_enabled())
         row.addWidget(QLabel("Первый"))
         row.addWidget(self.first_by_combo, 1)
         row.addWidget(self.first_at_combo, 1)
+        form.addRow(row)
+        row = QHBoxLayout()
+        row.addWidget(self.parallel_check)
         row.addSpacing(8)
         row.addWidget(QLabel("Процессы"))
         row.addWidget(self.workers_spin)
+        row.addStretch(1)
         form.addRow(row)
         lay.addLayout(form)
 
@@ -322,6 +369,25 @@ class PlacementPanel(QWidget):
         for b in (self.step_button, self.run_button, self.reset_button, self.protocol_button):
             row.addWidget(b)
         lay.addLayout(row)
+        self.procs_button = QPushButton("Сравнить 1 и N процессов")
+        self.procs_button.setToolTip("Полное размещение с текущими параметрами на двух копиях платы "
+                                     "в одном и в N процессах (N — поле «Процессы»): время, "
+                                     "ускорение, совпадение результата. Плата не меняется")
+        lay.addWidget(self.procs_button)
+
+        # метод обратного размещения
+        rg = QGroupBox("Метод обратного размещения (3.4)")
+        rvl = QVBoxLayout(rg)
+        self.reverse_button = QPushButton(_REVERSE_NAME)
+        self.reverse_button.setToolTip("Элементы по убыванию c_i = Σ r_ij (3.4.1) занимают позиции "
+                                       "сетки по возрастанию d_j = Σ d(p_j, p_k) (3.4.2); "
+                                       "закреплённые корпуса остаются на месте")
+        rvl.addWidget(self.reverse_button)
+        hint = QLabel("все корпуса ставятся сразу: самые связанные — в центр")
+        hint.setStyleSheet("color: #8a93a3;")
+        hint.setWordWrap(True)
+        rvl.addWidget(hint)
+        lay.addWidget(rg)
 
         # улучшение размещения
         og = QGroupBox("Улучшение размещения")
@@ -388,7 +454,16 @@ class PlacementPanel(QWidget):
         self.tabs.addTab(self.steps_table, "Шаги")
         self.tabs.addTab(c_box, "c_i")
         self.tabs.addTab(self.compare_table, "Сравнение")
+        self.reverse_table = _table(["Элемент", "c_i", "Позиция", "d_j", "X, мм", "Y, мм"])
+        self.reverse_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.reverse_table.setToolTip("Обратное размещение: от самого связанного элемента к наименее "
+                                      "связанному; позиция — номер ячейки сетки, d_j — сумма "
+                                      "расстояний до всех позиций")
+        self.procs_table = _table(["Процессов", "Время, с", "Ускорение"])
+        self.procs_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tabs.addTab(self.delta_table, "Матрица ΔF")
+        self.tabs.addTab(self.reverse_table, "Обратное (3.4)")
+        self.tabs.addTab(self.procs_table, "Процессы")
         self.tabs.setMinimumHeight(220)
         lay.addWidget(self.tabs, 3)
 
@@ -396,7 +471,7 @@ class PlacementPanel(QWidget):
             self.rule_combo, self.lam_spin, self.grid_spin, self.edge_spin, self.spacing_spin,
             self.metric_combo, self.rot_check, self.pad_check, self.nets_table, self.power_button,
             self.all_nets_button, self.fp_table, self.first_combo, self.first_by_combo,
-            self.first_at_combo, self.workers_spin, self.pads_weight_button]
+            self.first_at_combo, self.parallel_check, self.workers_spin, self.pads_weight_button]
 
         self.rule_combo.currentIndexChanged.connect(lambda _i: self._params_changed())
         self.lam_spin.valueChanged.connect(lambda _v: self._params_changed())
@@ -412,6 +487,8 @@ class PlacementPanel(QWidget):
         self.run_button.clicked.connect(lambda _c=False: self.run_all())
         self.reset_button.clicked.connect(lambda _c=False: self.reset())
         self.protocol_button.clicked.connect(lambda _c=False: self.save_protocol_interactive())
+        self.procs_button.clicked.connect(lambda _c=False: self.compare_processes())
+        self.reverse_button.clicked.connect(lambda _c=False: self.reverse_place())
 
     # --- параметры ----------------------------------------------------------------------------
     @property
@@ -498,8 +575,17 @@ class PlacementPanel(QWidget):
             "first_ref": self.first_combo.currentData() or None,
             "first_by": self.first_by_combo.currentData(),
             "first_at": self.first_at_combo.currentData(),
-            "workers": self.workers_spin.value(),
+            "workers": self.workers,
         }
+
+    @property
+    def workers(self) -> int:
+        """Число процессов перебора: значение «Процессы» в параллельном режиме, иначе 1."""
+        return self.workers_spin.value() if self.parallel_check.isChecked() else 1
+
+    def _update_workers_enabled(self) -> None:
+        """Поле «Процессы» активно только в параллельном режиме и вне сессии."""
+        self.workers_spin.setEnabled(self.parallel_check.isChecked() and self.placer is None)
 
     def opt_params(self) -> dict[str, Any]:
         """Параметры методов :mod:`~kicadfp.board.conn_optimize` (А, Б, С, метрика)."""
@@ -636,7 +722,7 @@ class PlacementPanel(QWidget):
         return True
 
     def _end(self) -> None:
-        self.placer = None
+        self._drop_placer()
         self._work = None
         self._states = {}
         self._set_locked(False)
@@ -649,6 +735,14 @@ class PlacementPanel(QWidget):
     def _set_locked(self, on: bool) -> None:
         for w in self._param_widgets:
             w.setEnabled(not on)
+        if not on:
+            self._update_workers_enabled()
+
+    def _drop_placer(self) -> None:
+        """Остановить процессы перебора текущего алгоритма (если были) и забыть его."""
+        if self.placer is not None:
+            self.placer.close()
+        self.placer = None
 
     def _commit(self, action: Callable[[], Any]) -> bool:
         """Выполнить шаги ``action`` на рабочей копии и перенести результат в документ
@@ -709,18 +803,22 @@ class PlacementPanel(QWidget):
         return True
 
     def _on_loaded(self) -> None:
-        self.placer = None
+        self._drop_placer()
         self._work = None
         self._states = {}
         self._opt_results = []
         self._compare = []
         self._place_md = ""
         self._last_result = None
+        self._reverse = None
+        self._proc_compare = None
         self._fill_nets()
         self._fill_fps()
         self._end()
         self._fill_compare()
         self._fill_delta(None)
+        self._fill_reverse(None)
+        self._fill_procs(None)
         self.result_label.setText("Действий ещё не было.")
         self._update_buttons()
 
@@ -761,7 +859,8 @@ class PlacementPanel(QWidget):
         self.reset_button.setEnabled(self.placer is not None)
         self.protocol_button.setEnabled(self.step_count > 0 or bool(self._place_md)
                                         or bool(self._opt_results) or bool(self._compare))
-        for b in (*self.opt_buttons.values(), self.compare_button):
+        for b in (*self.opt_buttons.values(), self.compare_button, self.reverse_button,
+                  self.procs_button):
             b.setEnabled(has)
 
     def _status_text(self) -> str:
@@ -905,11 +1004,12 @@ class PlacementPanel(QWidget):
         return self._preview_matrix()
 
     def _leave_session(self) -> None:
-        """Перед оптимизацией: запомнить протокол размещения и завершить сессию."""
+        """Перед оптимизацией и обратным размещением: запомнить протокол размещения и
+        завершить сессию."""
         if self.placer is not None:
             if self.placer.steps:
                 self._place_md = cp.protocol_markdown(self.placer)
-            self.placer = None
+            self._drop_placer()
             self._work = None
             self._states = {}
             self._set_locked(False)
@@ -985,6 +1085,130 @@ class PlacementPanel(QWidget):
         self._set_status("Сравнение методов: " + "; ".join(
             f"{r.method} {_fmt(r.improvement_pct, 2)} %" for r in results))
         return results
+
+    # --- обратное размещение ------------------------------------------------------------------
+    def reverse_place(self) -> rp.ReverseResult | None:
+        """«Обратное размещение (3.4)»: все подвижные корпуса ставятся сразу — самые связанные в
+        центр (:func:`~kicadfp.board.reverse_placement.reverse_place` с А, Б, С, метрикой и
+        матрицей R панели); результат переносится в документ одной операцией отмены.
+        ``None`` — платы нет или позиций не хватает (плата не меняется)."""
+        b = self.doc.board
+        if b is None:
+            return None
+        m = self._opt_matrix()
+        work = b.copy()
+        prm = self.opt_params()
+        res: rp.ReverseResult | None = None
+        err = ""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = rp.reverse_place(work, matrix=m, grid=prm["grid"], spacing=prm["spacing"],
+                                   edge_margin=prm["edge_margin"], metric=prm["metric"],
+                                   fixed_refs=self.locked_refs())
+        except ValueError as e:
+            err = str(e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if res is None:
+            self.show_error(_REVERSE_NAME, err)
+            return None
+        self._leave_session()
+        if board_poses(work) != board_poses(b):
+            self._apply_board(work)
+        self._reverse = res
+        self._opt_results.append(res)
+        self._fill_reverse(res)
+        self._show_reverse_result(res)
+        self.tabs.setCurrentWidget(self.reverse_table)
+        self._set_status(f"{_REVERSE_NAME}: F {_fmt(res.F_before, 2)} → {_fmt(res.F_after, 2)}, "
+                         f"позиций {res.slots_total}, корпусов {len(res.placed)}")
+        return res
+
+    def _show_reverse_result(self, r: rp.ReverseResult) -> None:
+        self._set_result(
+            _REVERSE_NAME,
+            [("Время", f"{r.elapsed_s * 1000:.1f} мс"),
+             ("F = Σ r·d", f"{_fmt(r.F_before, 2)} → {_fmt(r.F_after, 2)} "
+                           f"({_fmt(r.improvement_pct, 2)} %)"),
+             ("Длина резинок", f"{_fmt(r.ratsnest_before, 2)} → {_fmt(r.ratsnest_after, 2)} мм"),
+             ("Позиций m / корпусов n", f"{r.slots_total} / {len(r.placed)}"
+                                        + (f" (закреплено {len(r.fixed)})" if r.fixed else "")),
+             ("Связей", f"{r.connections_count} пар r>0, {r.ratsnest_edges} резинок")])
+
+    def _fill_reverse(self, r: rp.ReverseResult | None) -> None:
+        """Вкладка «Обратное (3.4)»: элемент, c_i, позиция, d_j, координаты центра позиции."""
+        t = self.reverse_table
+        rows = list(r.rows) if r is not None else []
+        t.setUpdatesEnabled(False)
+        try:
+            t.setRowCount(len(rows))
+            right = Qt.AlignmentFlag.AlignRight
+            for i, row in enumerate(rows):
+                cells = [row.ref, _fmt(row.c, 4), f"p{row.slot + 1}", _fmt(row.d, 2),
+                         _fmt(row.x, 2), _fmt(row.y, 2)]
+                for c, text in enumerate(cells):
+                    t.setItem(i, c, _item(text, right if c else None))
+        finally:
+            t.setUpdatesEnabled(True)
+
+    # --- сравнение 1 и N процессов -----------------------------------------------------------
+    def _place_copy(self, workers: int) -> tuple[float, kb.Board]:
+        """Полное размещение с текущими параметрами на копии исходной расстановки в ``workers``
+        процессах; вернуть (время, с; плату)."""
+        work = self.doc.board.copy()
+        if self.placer is not None and 0 in self._states:
+            _apply_poses(work, self._states[0])     # от начала сессии, а не с середины
+        opts = dict(self.options(), workers=workers)
+        t0 = time.perf_counter()
+        placer = cp.ConnPlacer(work, **opts)
+        placer.run()
+        return time.perf_counter() - t0, work
+
+    def compare_processes(self) -> ProcessCompare | None:
+        """«Сравнить 1 и N процессов»: полное размещение на двух независимых копиях платы — в
+        одном и в N процессах (N — «Процессы»; если там 1 — :func:`default_workers`). Плата
+        документа, сессия и стек отмены не меняются. Итог — в «Результат» и во вкладке
+        «Процессы»."""
+        if self.doc.board is None:
+            return None
+        n = self.workers_spin.value()
+        if n == 1:
+            n = default_workers()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        err = ""
+        try:
+            t1, b1 = self._place_copy(1)
+            tn, bn = self._place_copy(n)
+        except ValueError as e:
+            err = str(e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if err:
+            self.show_error("Сравнение процессов", err)
+            return None
+        res = ProcessCompare(n, t1, tn, board_poses(b1) == board_poses(bn))
+        self._proc_compare = res
+        self._fill_procs(res)
+        same = "да" if res.same else "нет"
+        self._set_result(f"Сравнение: 1 и {n} процессов",
+                         [("t₁", f"{t1:.3f} с"),
+                          (f"t<sub>{n}</sub>", f"{tn:.3f} с"),
+                          (f"Ускорение t₁/t<sub>{n}</sub>", f"{_fmt(res.speedup, 2)}"),
+                          ("Результат совпадает", same)])
+        self.tabs.setCurrentWidget(self.procs_table)
+        self._set_status(f"Сравнение процессов: 1 — {t1:.3f} с, {n} — {tn:.3f} с, "
+                         f"ускорение {_fmt(res.speedup, 2)}, результат совпадает: {same}")
+        return res
+
+    def _fill_procs(self, r: ProcessCompare | None) -> None:
+        """Вкладка «Процессы»: время и ускорение для 1 и N процессов."""
+        t = self.procs_table
+        rows = [] if r is None else [(1, r.t1, 1.0), (r.workers, r.tn, r.speedup)]
+        t.setRowCount(len(rows))
+        right = Qt.AlignmentFlag.AlignRight
+        for i, (k, sec, sp) in enumerate(rows):
+            for c, text in enumerate((str(k), f"{sec:.3f}", _fmt(sp, 2))):
+                t.setItem(i, c, _item(text, right))
 
     # --- блок «Результат» ---------------------------------------------------------------------
     def _set_result(self, title: str, rows: list[tuple[str, str]]) -> None:
@@ -1076,24 +1300,26 @@ class PlacementPanel(QWidget):
 
     # --- протокол -----------------------------------------------------------------------------
     def protocol_text(self) -> str:
-        """Протокол Markdown: размещение (если было) + все оптимизации + сравнение методов."""
+        """Протокол Markdown: размещение (если было) + обратные размещения и оптимизации в
+        порядке выполнения + сравнение методов."""
         parts: list[str] = []
         if self.placer is not None and self.placer.steps:
             parts.append(cp.protocol_markdown(self.placer))
         elif self._place_md:
             parts.append(self._place_md)
         for r in self._opt_results:
-            parts.append(co.protocol_markdown(r))
+            parts.append(rp.protocol_markdown(r) if isinstance(r, rp.ReverseResult)
+                         else co.protocol_markdown(r))
         if self._compare:
             parts.append("# Сравнение методов улучшения размещения\n\n" + co.compare_markdown(self._compare))
             parts += [co.protocol_markdown(r) for r in self._compare]
         if not parts:
-            raise ValueError("ни размещения, ни оптимизации ещё не было")
+            raise ValueError("ни размещения, ни обратного размещения, ни оптимизации ещё не было")
         return "\n".join(parts)
 
     def save_protocol(self, path: str | PathLike[str]) -> Path:
         """Записать протокол: ``.csv`` — таблица шагов размещения (``;``), иначе Markdown
-        (размещение + оптимизация)."""
+        (размещение, обратное размещение, оптимизация)."""
         p = Path(path).expanduser()
         if p.suffix.lower() == ".csv":
             if self.placer is None or not self.placer.steps:

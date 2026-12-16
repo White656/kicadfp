@@ -1,7 +1,9 @@
 """Док-панель «Размещение по связности» (:mod:`kicadfp.gui.placement_panel`): pytest-qt,
 платформа offscreen, плата ``tests/fixtures/boards/346_8.brd`` (копия во временном каталоге).
 Сценарии: шаг меняет позицию и пишет журнал, отмена и повтор, «До конца», «Сброс», протокол
-.md/.csv, исключение цепей питания, оверлей канвы и строка состояния."""
+.md/.csv, исключение цепей питания, оверлей канвы и строка состояния; параллельный режим и
+«Сравнить 1 и N процессов»; обратное размещение (3.4) — одна операция отмены, вкладка,
+ошибка нехватки позиций, закреплённые корпуса, оптимизация после него."""
 
 from __future__ import annotations
 
@@ -17,9 +19,10 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from kicadfp.board import conn_placement as cp  # noqa: E402
+from kicadfp.board.model import edge_bbox, fp_bbox  # noqa: E402
 from kicadfp.gui.board_document import Sel  # noqa: E402
 from kicadfp.gui.board_window import BoardWindow  # noqa: E402
-from kicadfp.gui.placement_panel import PlacementPanel, board_poses  # noqa: E402
+from kicadfp.gui.placement_panel import PlacementPanel, board_poses, default_workers  # noqa: E402
 
 from ._board_helpers import BRD  # noqa: E402
 
@@ -265,3 +268,154 @@ def test_lab5_controls(panel):
     got = panel.options()["weights"]
     assert set(got) <= set(cp.pad_count_weights(panel.doc.board))
     assert len(got) >= len(expected) - 1
+
+
+def test_parallel_checkbox(win, panel):
+    assert panel.parallel_check.isChecked()
+    assert panel.workers_spin.value() == default_workers() and panel.workers_spin.isEnabled()
+    assert panel.options()["workers"] == default_workers()
+    panel.parallel_check.setChecked(False)
+    assert not panel.workers_spin.isEnabled() and panel.options()["workers"] == 1
+    panel.parallel_check.setChecked(True)
+    panel.workers_spin.setValue(1)
+    assert panel.workers_spin.isEnabled() and panel.options()["workers"] == 1
+    # на время сессии флажок и поле заблокированы, после «Сброса» — снова доступны
+    panel.parallel_check.setChecked(False)
+    panel.step()
+    assert panel.placer.params["workers"] == 1
+    assert not panel.parallel_check.isEnabled() and not panel.workers_spin.isEnabled()
+    panel.reset()
+    assert panel.parallel_check.isEnabled() and not panel.workers_spin.isEnabled()
+    panel.parallel_check.setChecked(True)
+    assert panel.workers_spin.isEnabled()
+
+
+def test_compare_processes_leaves_board(win, panel):
+    n = min(2, panel.workers_spin.maximum())
+    panel.workers_spin.setValue(n)
+    expect = n if n > 1 else default_workers()
+    before = board_poses(win.board)
+    n_undo = len(win.document._undo)
+    modified = win.document.is_modified
+    res = panel.compare_processes()
+    assert res is not None and res.workers == expect and res.same
+    assert res.t1 > 0 and res.tn > 0 and res.speedup > 0
+    assert board_poses(win.board) == before
+    assert len(win.document._undo) == n_undo and win.document.is_modified == modified
+    t = panel.procs_table
+    assert t.rowCount() == 2
+    assert (t.item(0, 0).text(), t.item(1, 0).text()) == ("1", str(expect))
+    assert t.item(0, 2).text() == "1"
+    assert panel.tabs.currentWidget() is t
+    text = panel.result_label.text()
+    assert f"Сравнение: 1 и {expect} процессов" in text and "Результат совпадает" in text
+    assert "<b>да</b>" in text
+    # во время сессии: сессия и плата не меняются
+    panel.step()
+    mid = board_poses(win.board)
+    n_undo = len(win.document._undo)
+    res2 = panel.compare_processes()
+    assert res2.same and panel.active and panel.step_count == 1
+    assert board_poses(win.board) == mid and len(win.document._undo) == n_undo
+
+
+def test_compare_processes_n1_uses_default(win, panel):
+    panel.workers_spin.setValue(1)
+    res = panel.compare_processes()
+    assert res.workers == default_workers() and res.same
+
+
+def test_reverse_place_one_undo_and_tab(win, panel, tmp_path):
+    # исходная расстановка 346_8 уже лучше решётки из двух позиций (X1 — крупное препятствие),
+    # поэтому сначала уводим DD1 в левый верхний угол платы: F растёт, обратное — уменьшает
+    fp = next(f for f in win.board.footprints if f.ref == "DD1")
+    eb, bb = edge_bbox(win.board), fp_bbox(fp)
+    win.document.select(Sel("fp", fp))
+    assert win.set_footprint_pose(fp.x + eb[0] + 1 - bb[0], fp.y + eb[1] + 1 - bb[1], fp.rot)
+    before = board_poses(win.board)
+    x1 = fp_pos(win, "X1")
+    n_undo = len(win.document._undo)
+    res = panel.reverse_place()
+    assert res is not None and res.method == "reverse"
+    assert board_poses(win.board) != before
+    assert len(win.document._undo) == n_undo + 1
+    assert fp_pos(win, "X1") == x1            # X1 закреплён (E₀)
+    assert "X1" in res.fixed and set(res.placed) == {"DD1", "R1"}
+    assert res.F_after < res.F_before
+    assert res.slots_total >= len(res.placed)
+    # вкладка «Обратное (3.4)»: от самого связанного к наименее связанному
+    t = panel.reverse_table
+    assert t.rowCount() == len(res.rows) == len(res.placed)
+    assert [t.item(r, 0).text() for r in range(t.rowCount())] == [row.ref for row in res.rows]
+    cs = [row.c for row in res.rows]
+    assert cs == sorted(cs, reverse=True)
+    assert panel.tabs.currentWidget() is t
+    text = panel.result_label.text()
+    assert "Обратное размещение (3.4)" in text and "F = Σ r·d" in text
+    assert "Позиций m / корпусов n" in text and "резинок" in text
+    assert panel.status_text.startswith("Обратное размещение (3.4): F ")
+    # корпуса стоят центрами габаритов в центрах позиций
+    for row in res.rows:
+        fp = next(f for f in win.board.footprints if f.ref == row.ref)
+        b = fp_bbox(fp)
+        assert (b[0] + b[2]) / 2 == pytest.approx(row.x, abs=0.01)
+        assert (b[1] + b[3]) / 2 == pytest.approx(row.y, abs=0.01)
+    # протокол
+    text = panel.save_protocol(tmp_path / "rev.md").read_text(encoding="utf-8")
+    assert "c_i" in text and "d_j" in text
+    assert panel.protocol_button.isEnabled()
+    # одна операция отмены
+    assert win.undo()
+    assert board_poses(win.board) == before
+
+
+def test_reverse_place_ends_session_keeps_protocol(win, panel, tmp_path):
+    panel.step()
+    assert panel.active
+    res = panel.reverse_place()
+    assert res is not None and not panel.active and panel.rule_combo.isEnabled()
+    text = panel.save_protocol(tmp_path / "p.md").read_text(encoding="utf-8")
+    assert "Шаг" in text and "d_j" in text
+
+
+def test_reverse_place_error_leaves_board(win, panel):
+    errors = []
+    win.show_error = lambda title, text: errors.append((title, text))
+    panel.edge_spin.setValue(50.0)
+    before = board_poses(win.board)
+    n_undo = len(win.document._undo)
+    assert panel.reverse_place() is None
+    assert errors and errors[0][0] == "Обратное размещение (3.4)"
+    assert "недостаточно позиций" in errors[0][1]
+    assert board_poses(win.board) == before and len(win.document._undo) == n_undo
+    assert panel.reverse_table.rowCount() == 0
+
+
+def test_reverse_place_locked_untouched(win, panel):
+    assert panel.set_locked("R1", True)
+    x1, r1 = fp_pos(win, "X1"), fp_pos(win, "R1")
+    res = panel.reverse_place()
+    assert res is not None and res.placed == ["DD1"] and set(res.fixed) == {"X1", "R1"}
+    assert fp_pos(win, "X1") == x1 and fp_pos(win, "R1") == r1
+
+
+def test_optimize_after_reverse(win, panel):
+    rev = panel.reverse_place()
+    assert rev is not None
+    # решётка позиций крупная — локальные сдвиги на шаг С заметно уменьшают F
+    loc = panel.optimize("local")
+    assert loc.moves and loc.F_after < loc.F_before - 1.0
+    assert loc.F_before == pytest.approx(rev.F_after)
+    for meth in ("pairs-classic", "pairs-matrix"):
+        res = panel.optimize(meth)
+        assert res is not None
+        if res.moves:
+            assert res.F_after != pytest.approx(res.F_before)
+    # «Сравнить все» от расстановки после обратного размещения (отмена локальных сдвигов)
+    assert win.undo()
+    results = panel.compare_all()
+    assert results[0].F_before == pytest.approx(rev.F_after)
+    assert any(r.moves for r in results)
+    for r in results:
+        if r.moves:
+            assert r.F_after < r.F_before

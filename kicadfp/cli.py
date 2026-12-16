@@ -24,8 +24,8 @@
 ``render PATH``                изображение SVG/PNG (``-o``, ``--layers``, ``--scale`` …)
 ``gui [PATH]``                 единое окно: платы, корпуса, библиотеки (нужен PySide6)
 ``board [FILE]``               редактор плат .brd / .kicad_pcb (нужен PySide6)
-``place FILE``                 размещение корпусов платы по связности (``-o``, ``--rule``,
-                               ``--lam``, ``--grid``, ``--metric``, ``--protocol`` …)
+``place FILE``                 размещение корпусов платы по связности (``-o``, ``--method``,
+                               ``--rule``, ``--lam``, ``--grid``, ``--metric``, ``--protocol`` …)
 =============================  =============================================================
 
 PATH — файл ``.kicad_mod`` (KiCad 5–10), каталог ``.pretty`` (команда применяется ко всем
@@ -509,11 +509,17 @@ def build_parser() -> argparse.ArgumentParser:
                  "Последовательное размещение корпусов платы .brd / .kicad_pcb по связности: "
                  "на каждом шаге по правилу выбирается элемент, сильнее всего связанный с уже "
                  "размещёнными, и ставится в позицию сетки внутри контура с минимальной "
-                 "суммарной взвешенной длиной связей. Заблокированные корпуса и --fixed не "
-                 "сдвигаются. Без -o файл не записывается. Код возврата 1 — не все корпуса "
+                 "суммарной взвешенной длиной связей. С --method reverse — метод обратного "
+                 "размещения (3.4): элементы по возрастанию c_i = Σ r_ij ставятся одновременно "
+                 "в позиции решётки по убыванию d_j = Σ d_jk. Заблокированные корпуса и --fixed "
+                 "не сдвигаются. Без -o файл не записывается. Код возврата 1 — не все корпуса "
                  "поместились (вынесены за контур).")
     sp.add_argument("path", metavar="FILE", help="файл платы .brd или .kicad_pcb")
     sp.add_argument("-o", "--output", metavar="OUT", help="записать результат в OUT")
+    sp.add_argument("--method", choices=("sequential", "reverse"), default="sequential",
+                    help="метод: sequential — последовательное размещение по связности (по "
+                         "умолчанию), reverse — метод обратного размещения (3.4); для reverse "
+                         "--rule, --first*, --rotations, --pad-level и --workers не используются")
     sp.add_argument("--rule", choices=_PLACE_RULES, default="relative",
                     help="правило выбора элемента: kurtzberg (3.3.1), sum (3.3.3), nets (3.3.4), "
                          "vazhenin (3.3.5), relative (3.3.6, по умолчанию)")
@@ -2351,6 +2357,8 @@ def _cmd_place(ns: argparse.Namespace, extras: list[str]) -> int:
     ignore: list[str] = []
     for name in split(ns.ignore_nets):
         ignore += list(_cp.POWER_NET_PATTERNS) if name.lower() == "power" else [name]
+    if ns.method == "reverse":
+        return _place_reverse(ns, board, ignore, split(ns.fixed))
     result = _cp.conn_autoplace(
         board, rule=ns.rule, lam=ns.lam, grid=ns.grid, spacing=ns.spacing,
         edge_margin=ns.edge_margin, metric=ns.metric, pad_level=ns.pad_level,
@@ -2369,17 +2377,7 @@ def _cmd_place(ns: argparse.Namespace, extras: list[str]) -> int:
     _out(f"Σ r_ij·d_ij: {result.before_total_length:.3f} -> {result.total_length:.3f}")
     _out(f"длина линий связей, мм: {result.before_ratsnest_length:.3f} -> "
          f"{result.ratsnest_length:.3f}")
-    opt_texts: list[str] = []
-    if ns.optimize:
-        from .board import conn_optimize as _co
-        for meth in ns.optimize:
-            res = _co.optimize(board, meth, matrix=result.matrix, grid=ns.grid,
-                               spacing=ns.spacing, edge_margin=ns.edge_margin, metric=ns.metric,
-                               fixed_refs=split(ns.fixed))
-            _out(f"{meth}: F {res.F_before:.3f} -> {res.F_after:.3f} "
-                 f"({res.improvement_pct:.2f} %), действий {len(res.moves)}, "
-                 f"{res.elapsed_s * 1000:.1f} мс")
-            opt_texts.append(_co.protocol_markdown(res))
+    opt_texts = _place_optimize(ns, board, result.matrix, split(ns.fixed))
     if ns.protocol:
         text = (_cp.protocol_csv(result) if ns.protocol.lower().endswith(".csv")
                 else "\n".join([_cp.protocol_markdown(result)] + opt_texts))
@@ -2389,6 +2387,57 @@ def _cmd_place(ns: argparse.Namespace, extras: list[str]) -> int:
     if result.failed:
         _err("не поместились (вынесены за контур): " + ", ".join(result.failed))
         return EXIT_ISSUES
+    return EXIT_OK
+
+
+def _place_optimize(ns: argparse.Namespace, board, matrix, fixed: list[str]) -> list[str]:
+    """Цепочка ``--optimize`` после размещения; возвращает протоколы методов (Markdown)."""
+    texts: list[str] = []
+    if not ns.optimize:
+        return texts
+    from .board import conn_optimize as _co
+    for meth in ns.optimize:
+        res = _co.optimize(board, meth, matrix=matrix, grid=ns.grid, spacing=ns.spacing,
+                           edge_margin=ns.edge_margin, metric=ns.metric, fixed_refs=fixed)
+        _out(f"{meth}: F {res.F_before:.3f} -> {res.F_after:.3f} "
+             f"({res.improvement_pct:.2f} %), действий {len(res.moves)}, "
+             f"{res.elapsed_s * 1000:.1f} мс")
+        texts.append(_co.protocol_markdown(res))
+    return texts
+
+
+def _place_reverse(ns: argparse.Namespace, board, ignore: list[str], fixed: list[str]) -> int:
+    """``place --method reverse``: метод обратного размещения
+    (:func:`kicadfp.board.reverse_placement.reverse_place`)."""
+    from .board import conn_placement as _cp
+    from .board import io as _bio
+    from .board import reverse_placement as _rp
+
+    matrix = _cp.connection_matrix(
+        board, ns.lam, _cp.pad_count_weights(board) if ns.weights == "pads" else None, ignore,
+        ns.max_net_size)
+    res = _rp.reverse_place(board, matrix, grid=ns.grid, spacing=ns.spacing,
+                            edge_margin=ns.edge_margin, metric=ns.metric, fixed_refs=fixed)
+    cw, ch = res.cell
+    _out(f"метод обратного размещения (3.4), λ = {matrix.lam}: позиций m = {res.slots_total}, "
+         f"корпусов n = {len(res.placed)}, ячейка {cw:g} × {ch:g} мм")
+    if res.fixed:
+        _out("неподвижные: " + ", ".join(res.fixed))
+    width = max([len(r.ref) for r in res.rows] + [7])
+    _out(f"{'элемент':<{width}}  {'c_i':>9}  {'позиция':>7}  {'d_j':>10}  {'X':>9}  {'Y':>9}")
+    for r in res.rows:
+        _out(f"{r.ref:<{width}}  {r.c:>9.3f}  {'p' + str(r.slot + 1):>7}  {r.d:>10.3f}  "
+             f"{r.x:>9.4f}  {r.y:>9.4f}")
+    _out(f"F = Σ r_ij·d_ij: {res.F_before:.3f} -> {res.F_after:.3f} "
+         f"({res.improvement_pct:.2f} %), {res.elapsed_s * 1000:.1f} мс")
+    _out(f"длина линий связей, мм: {res.ratsnest_before:.3f} -> {res.ratsnest_after:.3f}")
+    opt_texts = _place_optimize(ns, board, matrix, fixed)
+    if ns.protocol:
+        text = (_rp.protocol_csv(res) if ns.protocol.lower().endswith(".csv")
+                else "\n".join([_rp.protocol_markdown(res)] + opt_texts))
+        Path(ns.protocol).write_text(text, encoding="utf-8")
+    if ns.output:
+        _bio.save(board, ns.output)
     return EXIT_OK
 
 
