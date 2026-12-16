@@ -40,6 +40,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 import time
@@ -127,6 +128,10 @@ class _State:
             matrix = connection_matrix(board)
         if len(matrix.refs) != len(board.footprints):
             raise ValueError("матрица соединений построена для другой платы")
+        if any(a is not b for a, b in zip(matrix.footprints, board.footprints)):
+            # матрица построена по другой копии платы (панель оптимизирует копию): привязать
+            # её к корпусам этой платы, иначе F до/после считается по чужим положениям
+            matrix = dataclasses.replace(matrix, footprints=list(board.footprints))
         self.board, self.m, self.metric = board, matrix, metric
         self.eb, self.poly = eb, outline_polygon(board)
         self.spacing, self.margin = float(spacing), float(edge_margin)

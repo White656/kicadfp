@@ -103,3 +103,18 @@ def test_cli_place_optimize(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "pairs-matrix" in out and "local" in out
     assert "Матрица улучшений" in proto.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("method", co.METHODS)
+def test_f_after_uses_optimized_board_when_matrix_from_other_copy(method):
+    """Панель строит R по плате документа, а оптимизирует её копию: F «после» должно
+    считаться по оптимизированной плате, а не по корпусам, к которым привязана матрица."""
+    src = make_board()
+    matrix = cp.connection_matrix(src)
+    work = src.copy()
+    res = co.optimize(work, method, matrix=matrix, grid=1.0, spacing=0.5, edge_margin=0.5)
+    assert res.moves, "на «плохой» расстановке должны быть улучшения"
+    fresh = cp.connection_matrix(work)
+    assert res.F_after == pytest.approx(cp.weighted_length(work, fresh))
+    assert res.F_after < res.F_before - 1e-6
+    assert res.F_before == pytest.approx(cp.weighted_length(src, matrix))

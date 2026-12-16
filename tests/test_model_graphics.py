@@ -400,12 +400,12 @@ def test_move_rotate_mirror_all_kinds():
         assert list(g.points) == [(x + 1, y + 2) for x, y in pts]
         g.move(-1, -2)
         g.rotate(90)
-        assert list(g.points) == pytest.approx([(y, -x) for x, y in pts], abs=1e-6)
+        assert [c for p in g.points for c in p] == pytest.approx([c for x, y in pts for c in (y, -x)], abs=1e-6)
         g.rotate(-90)
         g.mirror("x", 1.0)
-        assert list(g.points) == pytest.approx([(2 - x, y) for x, y in pts], abs=1e-6)
+        assert [c for p in g.points for c in p] == pytest.approx([c for x, y in pts for c in (2 - x, y)], abs=1e-6)
         g.mirror("y", 0.0)
-        assert list(g.points) == pytest.approx([(2 - x, -y) for x, y in pts], abs=1e-6)
+        assert [c for p in g.points for c in p] == pytest.approx([c for x, y in pts for c in (2 - x, -y)], abs=1e-6)
     with pytest.raises(ValueError):
         shapes[0].mirror("z")
 
