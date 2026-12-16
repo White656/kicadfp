@@ -397,6 +397,40 @@ def _restore_orient(fp: BoardFootprint, st: tuple) -> None:
         t.rot = r
 
 
+_SHARED_POOLS: dict = {}
+
+
+def _ping(x):
+    return x
+
+
+def shared_pool(workers: int):
+    """Общий пул из ``workers`` процессов перебора позиций: создаётся один раз и переиспользуется
+    всеми размещениями (запуск процессов не повторяется на каждом размещении)."""
+    pool = _SHARED_POOLS.get(workers)
+    if pool is None:
+        from concurrent.futures import ProcessPoolExecutor
+        import atexit
+        pool = _SHARED_POOLS[workers] = ProcessPoolExecutor(max_workers=workers)
+        if len(_SHARED_POOLS) == 1:
+            atexit.register(shutdown_pools)
+    return pool
+
+
+def warm_pool(workers: int) -> None:
+    """Заранее запустить процессы общего пула (и загрузить в них модуль), чтобы время
+    размещения не включало запуск процессов."""
+    if workers > 1:
+        list(shared_pool(workers).map(_ping, range(workers * 4)))
+
+
+def shutdown_pools() -> None:
+    """Остановить все общие пулы процессов."""
+    for pool in list(_SHARED_POOLS.values()):
+        pool.shutdown(wait=False, cancel_futures=True)
+    _SHARED_POOLS.clear()
+
+
 def _score_block(arg) -> list[tuple]:
     """Оценить позиции сетки одного блока строк (вызывается и в дочерних процессах)."""
     ctx, (gd, ky0, ky1, kx0, kx1) = arg
@@ -665,15 +699,13 @@ class ConnPlacer:
 
     def _get_pool(self):
         if self._pool is None:
-            from concurrent.futures import ProcessPoolExecutor
-            self._pool = ProcessPoolExecutor(max_workers=self.workers)
+            self._pool = shared_pool(self.workers)
         return self._pool
 
     def close(self) -> None:
         """Остановить процессы перебора позиций (``workers > 1``)."""
-        if self._pool is not None:
-            self._pool.shutdown(wait=True)
-            self._pool = None
+        # пул общий (:func:`shared_pool`) — процессы остаются для следующих размещений
+        self._pool = None
 
     # -- шаг -----------------------------------------------------------------
     def _clear(self) -> None:

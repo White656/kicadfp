@@ -88,8 +88,8 @@ Pose = tuple
 
 
 def default_workers() -> int:
-    """Число процессов по умолчанию: min(4, число ядер)."""
-    return max(1, min(4, os.cpu_count() or 1))
+    """Число процессов по умолчанию: min(8, число ядер)."""
+    return max(1, min(8, os.cpu_count() or 1))
 
 
 @dataclass
@@ -1159,6 +1159,7 @@ class PlacementPanel(QWidget):
         if self.placer is not None and 0 in self._states:
             _apply_poses(work, self._states[0])     # от начала сессии, а не с середины
         opts = dict(self.options(), workers=workers)
+        cp.warm_pool(workers)           # процессы запускаются заранее, вне замера
         t0 = time.perf_counter()
         placer = cp.ConnPlacer(work, **opts)
         placer.run()
