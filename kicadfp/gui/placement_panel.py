@@ -375,6 +375,22 @@ class PlacementPanel(QWidget):
                                      "ускорение, совпадение результата. Плата не меняется")
         lay.addWidget(self.procs_button)
 
+        # последовательный метод
+        sg = QGroupBox("Последовательный метод (3.3)")
+        sgl = QVBoxLayout(sg)
+        self.sequential_button = QPushButton("Последовательное размещение (3.3)")
+        self.sequential_button.setToolTip("Последовательный алгоритм размещения по связности: "
+                                          "корпуса ставятся по одному по выбранному правилу, "
+                                          "каждый — в позицию с минимальной L. Начинает заново "
+                                          "от исходной расстановки")
+        sgl.addWidget(self.sequential_button)
+        shint = QLabel("корпуса ставятся по одному: самый связанный с размещёнными — "
+                       "в позицию с минимальной длиной связей")
+        shint.setStyleSheet("color: #8a93a3;")
+        shint.setWordWrap(True)
+        sgl.addWidget(shint)
+        lay.addWidget(sg)
+
         # метод обратного размещения
         rg = QGroupBox("Метод обратного размещения (3.4)")
         rvl = QVBoxLayout(rg)
@@ -489,6 +505,7 @@ class PlacementPanel(QWidget):
         self.protocol_button.clicked.connect(lambda _c=False: self.save_protocol_interactive())
         self.procs_button.clicked.connect(lambda _c=False: self.compare_processes())
         self.reverse_button.clicked.connect(lambda _c=False: self.reverse_place())
+        self.sequential_button.clicked.connect(lambda _c=False: self.sequential_place())
 
     # --- параметры ----------------------------------------------------------------------------
     @property
@@ -1087,6 +1104,13 @@ class PlacementPanel(QWidget):
         return results
 
     # --- обратное размещение ------------------------------------------------------------------
+    def sequential_place(self) -> int:
+        """«Последовательное размещение (3.3)»: разместить все корпуса последовательным
+        алгоритмом по связности с начала (идущая сессия сначала сбрасывается)."""
+        if self.placer is not None:
+            self.reset()
+        return self.run_all()
+
     def reverse_place(self) -> rp.ReverseResult | None:
         """«Обратное размещение (3.4)»: все подвижные корпуса ставятся сразу — самые связанные в
         центр (:func:`~kicadfp.board.reverse_placement.reverse_place` с А, Б, С, метрикой и

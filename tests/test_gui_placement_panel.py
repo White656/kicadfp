@@ -419,3 +419,14 @@ def test_optimize_after_reverse(win, panel):
     for r in results:
         if r.moves:
             assert r.F_after < r.F_before
+
+
+def test_sequential_button_places_all_from_start(win, panel):
+    """Кнопка «Последовательное размещение (3.3)» размещает все корпуса; повторное нажатие
+    начинает заново и даёт тот же результат."""
+    assert panel.sequential_button.text() == "Последовательное размещение (3.3)"
+    panel.sequential_button.click()
+    first = [(f.ref, f.x, f.y) for f in win.board.footprints]
+    assert panel.placer is not None and not panel.placer.unplaced
+    panel.sequential_button.click()
+    assert [(f.ref, f.x, f.y) for f in win.board.footprints] == first
